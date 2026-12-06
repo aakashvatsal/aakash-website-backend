@@ -54,7 +54,7 @@ describe('Media Studio V7 invariants',()=>{
   it('keeps video production metadata on genuine video posts',()=>{
     const video:any={format:'reel',platform:'instagram',script:'Spoken content',
       shotLocation:'Studio',shotList:[{time:'0:00',shot:'camera'}]};
-    expect(studioPostForFormat(video)).toBe(video);
+    expect(studioPostForFormat(video)).toMatchObject(video);
   });
   it('flags closely repeated hooks while ignoring unrelated topics',()=>{
     expect(studioSimilar('the one chess mistake I keep making','the one chess mistake I keep making again')).toBeGreaterThan(.75);

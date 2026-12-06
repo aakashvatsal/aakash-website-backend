@@ -3,6 +3,7 @@ export type StudioFormat = 'reel' | 'short' | 'long_video' | 'carousel' | 'image
 export type StudioSlot = {
   id: string; date: string; platform: StudioPlatform; format: StudioFormat;
   seriesKey: string; seriesName: string;
+  countryEpisode?: { number: number; country: string };
 };
 export type StudioPost = StudioSlot & {
   title: string; hook: string; hookAlternatives: string[];
@@ -20,14 +21,33 @@ export type StudioPost = StudioSlot & {
 export const isStudioVideo = (format: StudioFormat): boolean =>
   format === 'reel' || format === 'short' || format === 'long_video';
 
-/** Hide obsolete video-only fields from legacy text posts without modifying stored data. */
+/** Single contract used for generation, legacy reads, edits and production. */
+export function studioFormatFields(slot: Pick<StudioSlot,'format'|'platform'>): string[] {
+  const {format,platform}=slot;
+  if(format==='story') return ['slides'];
+  if(format==='text') return ['copy', ...(platform==='linkedin'?['hashtags']:[])];
+  if(format==='carousel') return ['slides','caption','hashtags'];
+  if(format==='image') return ['cover','caption','hashtags'];
+  return ['script','shotLocation','shotList','cover','caption','hashtags',
+    ...(platform==='youtube'||platform==='instagram'?['pinnedComment']:[])];
+}
 export function studioPostForFormat(post: StudioPost): StudioPost {
-  if (post.format === 'text') return {
-    ...post, script: '', shotLocation: '', shotList: [], slides: [], cover: '', caption: '',
-  };
-  // Some legacy visual-only packages also included AI-generated spoken scripts.
-  if (!isStudioVideo(post.format) && post.script) return {...post, script: ''};
-  return post;
+  const fields=new Set(studioFormatFields(post));
+  const result={...post};
+  // Preserve useful legacy story overlay text only when no frames were stored.
+  if(post.format==='story' && !post.slides?.length && (post.copy||post.caption)) {
+    result.slides=[{headline:'',copy:post.copy||post.caption,visual:post.cover||post.shotLocation||''}];
+  }
+  for(const field of ['copy','script','shotLocation','cover','caption','pinnedComment'] as const)
+    if(!fields.has(field))result[field]='';
+  for(const field of ['shotList','slides','hashtags'] as const)
+    if(!fields.has(field))result[field]=[];
+  return result;
+}
+export function studioBody(post: StudioPost): string {
+  if(isStudioVideo(post.format))return post.script||'';
+  if(post.format==='story'||post.format==='carousel')return (post.slides||[]).map(s=>[s.headline,s.copy].filter(Boolean).join('\n')).join('\n');
+  return post.format==='text'?post.copy:post.caption;
 }
 
 export const MEDIA_STUDIO_PLATFORMS: StudioPlatform[] = ['instagram','youtube','linkedin','x','whatsapp'];

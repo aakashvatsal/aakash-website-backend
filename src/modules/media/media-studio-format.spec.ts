@@ -34,3 +34,21 @@ describe('Media Studio format-specific AI normalization',()=>{
     expect(normalized.shotList).toHaveLength(1);
   });
 });
+
+describe('native channel contract',()=>{
+  const service=Object.create(MediaStudioService.prototype) as any;
+  it.each(['instagram','whatsapp'])('generates only frame fields for %s stories',platform=>{
+    const slot={id:'story',date:'2026-12-06',platform,format:'story',seriesKey:'test',seriesName:'Test'};
+    const schema=service.schema(slot).properties.posts.items;
+    expect(schema.required).toContain('slides');
+    for(const name of ['copy','script','caption','pinnedComment','cover','shotList','hashtags'])expect(schema.required).not.toContain(name);
+    const post=service.normalize(slot,{slotId:'story',title:'Guitar practice',hook:'The guitar chord sounded wrong until I moved my finger',hookAlternatives:['A tiny guitar change'],slides:[{headline:'One chord',copy:'The chord sounded wrong, but one finger fixed it.',visual:'Close-up of guitar fretboard'}],copy:'Extra',caption:'Extra',pinnedComment:'Extra',script:'Extra',evidenceId:'valid'},new Set(['valid']),[]);
+    expect(post).toMatchObject({copy:'',caption:'',pinnedComment:'',script:'',shotList:[],hashtags:[]});
+    expect(post.slides).toHaveLength(1);
+  });
+  it('uses only publishable copy for X',()=>{
+    const required=service.schema({platform:'x',format:'text'}).properties.posts.items.required;
+    expect(required).toContain('copy');
+    for(const name of ['script','caption','slides','pinnedComment','hashtags'])expect(required).not.toContain(name);
+  });
+});

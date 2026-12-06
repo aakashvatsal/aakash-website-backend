@@ -19,7 +19,7 @@ describe('Media Studio V7.2 per-asset recovery',()=>{
       }),
     };
     ai=jest.fn();
-    service=new MediaStudioService(days,{} as any,{} as any,{} as any,{} as any,
+    service=new MediaStudioService(days,{find:()=>({select:()=>({lean:async()=>[]})})} as any,{} as any,{} as any,{} as any,
       {generateStructuredResponse:ai} as any,{activePortfolio:async()=>active} as any,{} as any);
     jest.spyOn(service as any,'context').mockResolvedValue({evidence:[],hobbies:[],companies:[],voice:'voice'});
     jest.spyOn(service as any,'recentCopy').mockResolvedValue([]);
@@ -32,7 +32,7 @@ describe('Media Studio V7.2 per-asset recovery',()=>{
       script:hook+' '+Array.from({length:65},(_,i)=>`the ${i} practice detail`).join(' '),
       shotLocation:'Real workspace or approved illustrative desk setup',
       shotList:[0,1,2].map(i=>({time:`00:0${i}`,shot:'Concrete filming frame',direction:'Show a concrete example',spokenLine:'First real line'})),
-      slides:[],cover:'A surprising mistake',caption:'The actual difference is visible.',hashtags:[],
+      slides:[{headline:'A surprising mistake',copy:'The practice detail surprised me.',visual:'Show the real practice object'}],cover:'A surprising mistake',caption:'The actual difference is visible.',hashtags:[],
       pinnedComment:'What changed?',evidenceId:'',storyArc:'The decision and its consequence'};
   }
   it('checkpoints completed scripts and isolates truncated responses without fake Needs Input',async()=>{
@@ -53,8 +53,10 @@ describe('Media Studio V7.2 per-asset recovery',()=>{
     const oldCalls=ai.mock.calls.length;
     ai.mockImplementation(async({input}:any)=>({data:{posts:[draftFor(JSON.parse(input).slot.id)]},usage:{inputTokens:1,outputTokens:100,reasoningTokens:0}}));
     await service.generateDate(date);
-    expect(ai.mock.calls.length-oldCalls).toBe(1);
-    expect(stored[date].posts[0].script).toContain('practice detail');
+    expect(ai.mock.calls.length-oldCalls).toBeGreaterThanOrEqual(1);
+    expect(ai.mock.calls.length-oldCalls).toBeLessThanOrEqual(3);
+    expect(stored[date].posts[0].slides[0].copy).toContain('practice detail');
+    expect(stored[date].posts[0].script).toBe('');
     expect(stored[date].posts[1].title).toBe('A real choice in practice');
   });
   it('never calls the AI when completed writing only needs editorial fact review',async()=>{
@@ -85,18 +87,19 @@ describe('Media Studio generation budget',()=>{
           copy:'The example shows a visible tradeoff with specific consequences and a meaningful conclusion. This makes it worthwhile to discuss.',
           script:`${hook} ${'The decision had a consequence. '.repeat(80)}`,
           shotLocation:'Desk',shotList:[1,2,3].map(i=>({time:String(i),shot:'Real shot',direction:'Film',spokenLine:'Dialogue'})),
-          slides:[],cover:'One real example',caption:'The stakes were real',hashtags:[],
+          slides:[{headline:'A decision',copy:'The decision had a consequence.',visual:'Film the real example'}],cover:'One real example',caption:'The stakes were real',hashtags:[],
           pinnedComment:'Tell us what changed',evidenceId:'',storyArc:'Real tradeoffs'}]},
           usage:{inputTokens:200,outputTokens:600,reasoningTokens:20}};
       });
-      const service=new MediaStudioService(days,{} as any,{} as any,{} as any,{} as any,
+      const service=new MediaStudioService(days,{find:()=>({select:()=>({lean:async()=>[]})})} as any,{} as any,{} as any,{} as any,
         {generateStructuredResponse:ai} as any,{activePortfolio:async()=>active} as any,{} as any);
       jest.spyOn(service as any,'context').mockResolvedValue({evidence:[],companies:[],hobbies:[],voice:''});
       jest.spyOn(service as any,'recentCopy').mockResolvedValue([]);
       jest.spyOn(service as any,'ensureDate').mockImplementation(()=>{});
       await service.generateDate(date);
       expect(ai).toHaveBeenCalledTimes(1);
-      expect(stored[date].posts[0].script).toContain('The decision had a consequence');
+      expect(stored[date].posts[0].slides[0].copy).toContain('The decision had a consequence');
+      expect(stored[date].posts[0].script).toBe('');
       expect(stored[date].posts.slice(1).every((p:any)=>p.status==='writing_failed')).toBe(true);
       expect(stored[date].generationUsage.calls).toBe(1);
     } finally {

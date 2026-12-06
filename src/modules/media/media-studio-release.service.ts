@@ -6,7 +6,8 @@ import { MediaContentItem, MediaContentItemStatus, MediaContentOrigin } from './
 import { MediaPublication, MediaDeliveryStatus, MediaProductionStatus } from './schemas/media-publication.schema';
 import { MediaMetricSnapshot, MetricSnapshotPeriod } from './schemas/media-metric-snapshot.schema';
 import { MediaPlatform, MediaPostType, MediaPostStatus } from './schemas/media-post.schema';
-import { StudioPost, studioAddDays, studioLocalDate, isStudioVideo, studioPostForFormat } from './media-studio-policy';
+import { StudioPost, studioAddDays, studioLocalDate, isStudioVideo, studioPostForFormat, studioBody } from './media-studio-policy';
+import { isWorldSeries, nextWorldEpisode } from './media-world-series';
 import { reviewStudioPost } from './media-studio-editorial';
 
 /**
@@ -39,14 +40,21 @@ export class MediaStudioReleaseService {
     // Upserts plus unique indexes make retries safe, including interrupted handoffs.
     // Do not mutate a publication after production has started: new writing must be
     // explicitly reviewed instead of silently overwriting filming/publishing work.
-    const body=isStudioVideo(post.format)?(post.script||post.copy||post.caption):(post.copy||post.caption);
+    if(isWorldSeries(post)){
+      const existing=await this.publications.find({'metadata.countryEpisode.number':{$exists:true},deliveryStatus:{$ne:MediaDeliveryStatus.CANCELLED},isActive:{$ne:false}}).select('metadata deliveryStatus publishedAt manualPublishCompletedAt').lean();
+      const next=nextWorldEpisode(existing.filter(p=>p.deliveryStatus===MediaDeliveryStatus.PUBLISHED),studioLocalDate());
+      if(existing.some(p=>p.deliveryStatus!==MediaDeliveryStatus.PUBLISHED&&(p.metadata?.countryEpisode as {number?:number}|undefined)?.number===next?.number&&p.metadata?.studioKey!==studioKey))throw new BadRequestException('This country already has a production draft. Complete or cancel it before creating another.');
+      if(!existing.some(p=>p.metadata?.studioKey===studioKey)&&(!post.countryEpisode||!next||post.countryEpisode.number!==next.number||post.countryEpisode.country!==next.country||date<next.dueDate))
+        throw new BadRequestException('World A to Z draft is not the next eligible country. Regenerate the day.');
+    }
+    const body=studioBody(post);
     const content=await this.content.findOneAndUpdate(
       {'metadata.studioKey':studioKey},
       {$setOnInsert:{title:post.title,thesis:post.hook,canonicalBody:body,
         story:post.storyArc||'',evidence:post.evidenceId?[post.evidenceId]:[],
         contentPillars:[post.seriesName],status:MediaContentItemStatus.READY,
         origin:MediaContentOrigin.HSAKAA,isActive:true,
-        metadata:{studioKey,studioDate:date,studioPostId:id,seriesKey:post.seriesKey,
+        metadata:{studioKey,studioDate:date,studioPostId:id,seriesKey:post.seriesKey,countryEpisode:post.countryEpisode,
           editorialScore:review.score,studioFingerprint:post.fingerprint,trend:post.trend??{status:'evergreen'},source:'media-studio'}}},
       {upsert:true,new:true},
     );
@@ -59,12 +67,12 @@ export class MediaStudioReleaseService {
       {$setOnInsert:{contentItemId:content._id,platform:post.platform as MediaPlatform,format,
         status:MediaPostStatus.SCRIPT_READY,productionStatus:MediaProductionStatus.NOT_STARTED,
         deliveryStatus:MediaDeliveryStatus.NOT_SCHEDULED,autoPublish:false,isActive:true,
-        title:post.title,hook:post.hook,caption:post.format==='text'?post.copy:(post.caption||post.copy),
+        title:post.title,hook:post.hook,caption:post.format==='story'?'':post.format==='text'?post.copy:post.caption,
         script:isStudioVideo(post.format)?(post.script||undefined):undefined,
         description:post.copy||undefined,
         cta:post.pinnedComment||undefined,hashtags:post.hashtags??[],
         slides:post.slides?.map(s=>[s.headline,s.copy].filter(Boolean).join('\n'))??[],
-        metadata:{studioKey,studioPostId:id,studioDate:date,seriesKey:post.seriesKey,
+        metadata:{studioKey,studioPostId:id,studioDate:date,seriesKey:post.seriesKey,countryEpisode:post.countryEpisode,
           source:'media-studio',editorialScore:review.score,studioFingerprint:post.fingerprint}}},
       {upsert:true,new:true},
     );
@@ -72,7 +80,7 @@ export class MediaStudioReleaseService {
     if(publication.metadata?.studioFingerprint && publication.metadata.studioFingerprint !== post.fingerprint)
       throw new BadRequestException('Writing changed after production handoff. The production record was preserved without overwriting approved media.');
     return {studioKey,date,id,contentItemId:String(content._id),publicationId:String(publication._id),
-      platform:publication.platform,seriesKey:post.seriesKey,
+      platform:publication.platform,seriesKey:post.seriesKey,countryEpisode:post.countryEpisode,
       writingStatus:post.status,productionStatus:publication.productionStatus,
       deliveryStatus:publication.deliveryStatus,status:publication.status,
       next:'Complete production assets, request preflight approval, then schedule through Media Production.'};

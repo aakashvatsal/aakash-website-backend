@@ -10,7 +10,8 @@ import { MediaMetricSnapshot, MetricSnapshotPeriod } from './schemas/media-metri
 import { MediaAccountMetricSnapshot } from './schemas/media-account-metric-snapshot.schema';
 import { MediaAudienceInsight } from './schemas/media-audience-insight.schema';
 import { MediaPlatform } from './schemas/media-post.schema';
-import { StudioPost, StudioSlot, studioAddDays, studioBuildSlots, studioFingerprint, studioLocalDate, studioSimilar, studioPostForFormat } from './media-studio-policy';
+import { StudioPost, StudioSlot, studioAddDays, studioBuildSlots, studioFingerprint, studioLocalDate, studioPostForFormat, studioFormatFields, studioBody } from './media-studio-policy';
+import { assignWorldEpisode, isWorldSeries, nextWorldEpisode } from './media-world-series';
 import { reviewStudioPost } from './media-studio-editorial';
 import { matchVerifiedCreatorTrend } from './media-creator-tags';
 
@@ -22,10 +23,8 @@ type Draft = {
   cover:string;caption:string;hashtags:string[];pinnedComment:string;
   evidenceId:string; storyArc:string;
 };
-const isText = (value: unknown) => typeof value === 'string' && value.trim().length > 0;
 const trim = (v: unknown, max = 5000) => typeof v === 'string' ? v.trim().slice(0,max) : '';
 const VIDEO = new Set(['reel','short','long_video']);
-const visualOnly = new Set(['image','carousel','story']);
 const STUDIO_OUTPUT_CAPS: Record<StudioSlot['format'], number> = {
   story: 1650, image: 1650, text: 1900, reel: 2900,
   short: 2900, carousel: 4000, long_video: 7600,
@@ -36,12 +35,13 @@ const envBound = (name:string, fallback:number, low:number, high:number):number 
 };
 const hasFinishedWriting=(post:StudioPost | undefined):boolean => {
   if (!post || !post.title || !post.hook || !post.hookAlternatives?.length) return false;
-  if (post.platform !== 'x' && post.platform !== 'linkedin' && !post.caption) return false;
-  if (VIDEO.has(post.format)) return (post.script||'').trim().split(/\s+/).length >= (post.format==='long_video'?350:55)
-    && Boolean(post.shotLocation) && (post.shotList?.length??0)>=3;
-  if (post.format==='carousel') return (post.slides?.length??0)>=4;
-  if (post.format==='text') return (post.copy||'').trim().length>=65;
-  return Boolean((post.copy||post.caption).trim()) && Boolean(post.shotLocation || post.slides?.length);
+  const clean=studioPostForFormat(post);
+  if (VIDEO.has(clean.format)) return (clean.script||'').trim().split(/\s+/).length >= (clean.format==='long_video'?650:65)
+    && Boolean(clean.shotLocation && clean.caption && clean.cover) && (clean.shotList?.length??0)>=3;
+  if (clean.format==='carousel') return clean.slides.length>=6 && Boolean(clean.caption) && clean.slides.every(s=>s.copy&&s.visual);
+  if (clean.format==='story') return clean.slides.length>=1 && clean.slides.length<=4 && clean.slides.every(s=>s.copy&&s.visual);
+  if (clean.format==='text') return clean.copy.trim().length>=40 && (clean.platform!=='x'||clean.copy.length<=280);
+  return Boolean(clean.caption && clean.cover);
 };
 
 @Injectable()
@@ -76,7 +76,7 @@ export class MediaStudioService {
       this.days.find({date:{$in:dates}}).lean(),
     ]);
     const byDate = new Map(records.map(x=>[x.date,x]));
-    const inWindow=(records.flatMap(x=>((x.posts??[]) as unknown as StudioPost[])))
+    const inWindow=(records.flatMap(x=>((x.posts??[]) as unknown as StudioPost[]))).map(studioPostForFormat)
       .filter(p=>p.title&&p.hook);
     const requiredChannels=['instagram','youtube','linkedin','x'];
     const missingChannels=requiredChannels.filter(ch=>!active.some(s=>s.channels.includes(ch)));
@@ -91,8 +91,14 @@ export class MediaStudioService {
         const posts = ((item?.posts ?? []) as unknown as StudioPost[]).map(raw=>{
           const post=studioPostForFormat(raw);
           if(!post.title || post.status==='writing_failed')return post;
-          const historical=inWindow.filter(p=>p.id!==post.id && p.title && p.hook);
+          const historical=inWindow.filter(p=>p.id!==post.id && p.title && p.hook && (!post.countryEpisode || p.countryEpisode?.number!==post.countryEpisode.number)).map(p=>({...p,copy:studioBody(p)}));
           const editorial=reviewStudioPost(post,historical);
+          if(post.editorial?.issues?.includes('Source evidence ID is not approved')){editorial.pass=false;editorial.score=Math.min(editorial.score,6);editorial.issues.push('Source evidence ID is not approved');}
+          if(post.editorial?.version===editorial.version && !post.editorial.pass && post.editorial.score<editorial.score){
+            editorial.score=post.editorial.score;editorial.pass=false;editorial.dimensions={...editorial.dimensions,...post.editorial.dimensions};
+            editorial.issues=[...new Set([...post.editorial.issues,...editorial.issues])];
+          }
+          if(isWorldSeries(post)&&!post.countryEpisode){editorial.pass=false;editorial.issues.push('Legacy World A to Z draft: regenerate to assign the correct country from Day 1');}
           // Re-evaluate legacy 'ready' records from older versions on read. Do not
           // mutate the database during GET or hide writing already completed.
           return {...post,editorial,status:post.status==='ready'&&!editorial.pass?'needs_review':post.status,
@@ -144,12 +150,12 @@ export class MediaStudioService {
       $or:[{publishedAt:{$gte:publishedSince}},{manualPublishCompletedAt:{$gte:publishedSince}}],
     }).select('title hook caption script platform').limit(150).lean();
     const planned = records.flatMap(x=>((x.posts ?? []) as unknown as StudioPost[]).map(p=>({
-      title:p.title,hook:p.hook,copy:trim(p.copy,300),
-      fingerprint:p.fingerprint,seriesKey:p.seriesKey,
+      title:p.title,hook:p.hook,copy:trim(studioBody(studioPostForFormat(p)),450),
+      fingerprint:p.fingerprint,seriesKey:p.seriesKey,countryEpisode:p.countryEpisode,
     })));
     const shipped = published.map(p=>({
       title:trim(p.title,180),hook:trim(p.hook,200),copy:trim(p.caption||p.script,300),
-      fingerprint:studioFingerprint(`${p.title} ${p.hook}`),seriesKey:'',
+      fingerprint:studioFingerprint(`${p.title} ${p.hook}`),seriesKey:'',countryEpisode:undefined,
     }));
     return [...planned,...shipped].slice(0,180);
   }
@@ -177,8 +183,9 @@ export class MediaStudioService {
       'Prioritize meaningful entertainment over rhetorical hooks. Never promise outcomes you cannot substantiate.',
       'Choose pacing and creative language natural to each platform: Instagram visual/personality, YouTube story/retention, LinkedIn experience + insight, X sharp and concise, WhatsApp informal short story.',
       'ONLY video formats (reel, short, long_video) use a spoken word-for-word script and timed shotList. Reel/Short 75-140 spoken words where appropriate; YouTube long 700-1200 spoken words. No filming instructions inside script.',
-      'For format=text, copy is the ONLY publishable body. Begin copy with the selected hook verbatim, then write the final platform-native post without production directions, script, video, voiceover, images, cover, caption, or shooting instructions. X text copy must fit within 280 characters including spaces and punctuation. LinkedIn text can be longer. For carousel, slides are complete slide-by-slide texts; for story, frames and overlay words must be clear.',
-      'Return filming location and timed shot timeline ONLY for actual video formats. For text formats, set script, shotLocation, cover and caption to empty strings, and shotList and slides to empty arrays; optional hashtags/pinnedComment may be included. For visual formats include relevant imagery or cover guidance, captions and optional hashtags.',
+      'Use only the fields permitted by the response schema. Stories use 1–4 frames: actual brief overlay words in copy, specific visual to capture in visual, optional headline. No separate caption, pinned comment, hashtags, or standalone text for stories. Carousels use 6–10 fully written slides plus caption. Image posts use visual direction and caption. Text posts use copy only, starting verbatim with hook. X: maximum 280 characters. Video uses script, shots, cover and native caption, never a second body.',
+      'Target independent editorial quality 9–10/10: a specific surprising hook, real stakes, escalating beats, a fresh earned ending, a memorable detail, no filler, no em dashes. Use humor only when natural. Before returning, revise weak or repetitive lines. Do not simply repeat the same hook in every field.',
+      'For a countryEpisode, explicitly identify the supplied country in the title or opening, focus exclusively on that country, use a respectful, specific, historically accurate story with a surprising human angle. Never invent travel, quotes, statistics or citations. Prefer established facts and mark uncertain claims for human verification. The episode number and country are assigned by the server, not by you.',
       'Avoid clickbait, no invented first-person memories, invented quotes, invented trips, invented metrics, invented accomplishments or pretend research.',
       'If evidence is insufficient for a personal story, select a clearly labeled prospective experiment or thoughtful commentary and flag evidenceId as empty.',
       'Select one actual supplied evidence id only when supported. Never fabricate source ids. Do not disclose private health or identifying personal details.',
@@ -193,25 +200,23 @@ export class MediaStudioService {
     ].join('\n');
   }
 
-  private schema() {
+  private schema(slot:StudioSlot) {
     const str = {type:'string'} as const;
     const strings = {type:'array',items:str} as const;
-    return {type:'object',additionalProperties:false,required:['posts'],
-      properties:{posts:{type:'array',items:{type:'object',additionalProperties:false,
-        required:['slotId','title','hook','hookAlternatives','copy','script','shotLocation','shotList','slides','cover','caption','hashtags','pinnedComment','evidenceId','storyArc'],
-        properties:{
+    const required=['slotId','title','hook','hookAlternatives','evidenceId','storyArc',...studioFormatFields(slot)];
+    const properties:Record<string,unknown>={
           slotId:str,title:str,hook:str,hookAlternatives:strings,copy:str,script:str,
           shotLocation:str,shotList:{type:'array',items:{type:'object',additionalProperties:false,
-            required:['time','shot','direction','spokenLine'],
-            properties:{time:str,shot:str,direction:str,spokenLine:str}}},
+            required:['time','shot','direction','spokenLine'],properties:{time:str,shot:str,direction:str,spokenLine:str}}},
           slides:{type:'array',items:{type:'object',additionalProperties:false,
             required:['headline','copy','visual'],properties:{headline:str,copy:str,visual:str}}},
           cover:str,caption:str,hashtags:strings,pinnedComment:str,evidenceId:str,storyArc:str,
-        }}}}};
+    };
+    return {type:'object',additionalProperties:false,required:['posts'],properties:{posts:{type:'array',items:{type:'object',additionalProperties:false,required,properties:Object.fromEntries(required.map(key=>[key,properties[key]]))}}}};
   }
 
   private normalize(slot: StudioSlot, draft: Draft|undefined, evidenceIds: Set<string>, seen: string[]): StudioPost {
-    const base: StudioPost = {
+    let base: StudioPost = {
       ...slot,title:trim(draft?.title,150),hook:trim(draft?.hook,240),
       hookAlternatives:Array.isArray(draft?.hookAlternatives)?draft!.hookAlternatives.map(x=>trim(x,220)).filter(Boolean).slice(0,3):[],
       copy:trim(draft?.copy,3500),script:trim(draft?.script,15000),
@@ -226,19 +231,8 @@ export class MediaStudioService {
       fingerprint:'',status:'needs_review',reason:'',source:'ai',
       storyArc:trim(draft?.storyArc,1100),trend:{status:'evergreen'},
     };
-    // Structured AI output contains universal fields; irrelevant fields must not leak
-    // into saved text-only posts, even when the model disregards the format instruction.
-    if (slot.format === 'text') {
-      base.script = '';
-      base.shotLocation = '';
-      base.shotList = [];
-      base.slides = [];
-      base.cover = '';
-      base.caption = '';
-    } else if (!VIDEO.has(slot.format)) {
-      base.script = '';
-    }
-    base.fingerprint=studioFingerprint(`${base.title} ${base.hook} ${base.script||base.copy}`);
+    base=studioPostForFormat(base);
+    base.fingerprint=studioFingerprint(`${base.title} ${base.hook} ${studioBody(base)}`);
     const reasons:string[]=[];
     if (!draft || !base.title) reasons.push('AI did not complete this slot');
     if (!base.hook || base.hook.length<12 || !base.hookAlternatives.length)
@@ -248,21 +242,17 @@ export class MediaStudioService {
       reasons.push('Chosen hook must be the spoken first line');
     if (VIDEO.has(slot.format)) {
       const words=base.script.split(/\s+/).filter(Boolean).length;
-      if (words<(slot.format==='long_video'?350:55)) reasons.push('Incomplete word-for-word video script');
+      if (words<(slot.format==='long_video'?650:65)) reasons.push('Incomplete word-for-word video script');
       if (!base.shotLocation || base.shotList.length<3) reasons.push('Incomplete location and shot-by-shot filming direction');
-    } else if (slot.format==='carousel' && base.slides.length<4) reasons.push('Carousel requires at least four fully written slides');
-    else if (visualOnly.has(slot.format) && !base.shotLocation && !base.slides.length) reasons.push('Missing visual/story production instructions');
-    else if (slot.format==='text' && base.copy.length<65) reasons.push('Text not ready to publish');
+    } else if (!hasFinishedWriting(base)) reasons.push('Incomplete platform-native writing package');
     if (slot.format==='text' && slot.platform==='x' && base.copy.length>280)
       reasons.push(`X text exceeds the 280-character limit (${base.copy.length}/280)`);
-    if (!base.caption && slot.platform!=='x' && slot.platform!=='linkedin') reasons.push('Missing final caption');
+    if (studioFormatFields(slot).includes('caption') && !base.caption) reasons.push('Missing final caption');
+    if (!hasFinishedWriting(base)) reasons.push('Incomplete platform-native writing package');
     if (base.evidenceId && !evidenceIds.has(base.evidenceId)) reasons.push('Unverified evidence reference');
     // A personal story must be verifiable; commentary without an evidence id
     // is permitted only as owner-reviewed, not silently publication-ready.
-    if (!base.evidenceId) reasons.push('Owner to verify personal facts and any external research');
-    const candidate=studioFingerprint(`${base.title} ${base.hook}`);
-    if (seen.some(v=>studioSimilar(v,candidate)>=0.76))
-      reasons.push('Too close to previously planned story or opening hook');
+    if (!base.evidenceId) reasons.push(base.countryEpisode?'Owner must fact-check country facts before marking ready':'Owner to verify personal facts and any external research');
     if (/stay with the concrete moment|here's the problem|turn one disagreement into an observable question|editorial completion|write a script|capture one real moment/i.test(`${base.script} ${base.copy}`))
       reasons.push('Contains AI writing instructions or generic filler');
     const previousHistory=seen.map(v=>({title:v,hook:''}));
@@ -275,7 +265,6 @@ export class MediaStudioService {
     base.status=reasons.length?'needs_review':'ready';
     base.reason=[...new Set(reasons)].join('; ');
     if (!draft) {base.status='writing_failed';base.reason='Writing was interrupted; retry this asset. No additional personal information is required.';base.source='not_generated';}
-    seen.push(candidate);
     return base;
   }
 
@@ -288,7 +277,16 @@ export class MediaStudioService {
     const series=await this.series.activePortfolio();
     if (series.length<5 || series.length>8)
       throw new BadRequestException('Activate 5–8 series in Series Studio before generating content');
-    const slots=studioBuildSlots(date,series);
+    let slots=studioBuildSlots(date,series);
+    // Never replace a package already handed to production, including published assets.
+    const linked=await this.publications.find({'metadata.source':'media-studio','metadata.studioDate':date,deliveryStatus:{$ne:MediaDeliveryStatus.CANCELLED}}).select('metadata').lean();
+    const lockedIds=new Set(linked.map(p=>String(p.metadata?.studioPostId)));
+    if(series.some(isWorldSeries)){
+      const worldPublications=await this.publications.find({'metadata.countryEpisode.number':{$exists:true},deliveryStatus:{$ne:MediaDeliveryStatus.CANCELLED},isActive:{$ne:false}}).select('metadata deliveryStatus publishedAt manualPublishCompletedAt').lean();
+      const next=nextWorldEpisode(worldPublications.filter(p=>p.deliveryStatus===MediaDeliveryStatus.PUBLISHED),studioLocalDate());
+      const reserved=worldPublications.find(p=>p.deliveryStatus!==MediaDeliveryStatus.PUBLISHED&&(p.metadata?.countryEpisode as {number?:number}|undefined)?.number===next?.number);
+      slots=assignWorldEpisode(slots,series,reserved?undefined:next,date,lockedIds);
+    }
     if (!slots.length) throw new BadRequestException('No selected series can publish on the supported platforms');
     const missingChannels=['instagram','youtube','linkedin','x'].filter(ch=>!series.some(s=>s.channels.includes(ch)));
     if (missingChannels.length) throw new BadRequestException(`Required weekly platforms have no active series: ${missingChannels.join(', ')}. Enable these platforms on an active series.`);
@@ -299,21 +297,23 @@ export class MediaStudioService {
       const [ctx,recent,trends]=await Promise.all([this.context(),this.recentCopy(date),
         typeof this.series.trendSignals==='function' ? this.series.trendSignals().catch(()=>({available:false,entries:[]})) : Promise.resolve({available:false,entries:[]})]);
       const evidenceIds=new Set(ctx.evidence.map(e=>e.id));
-      const historical=recent.map(x=>studioFingerprint(`${x.title} ${x.hook}`));
-      const posts=slots.map(slot=>previousById.get(slot.id)??this.normalize(slot,undefined,evidenceIds,[]));
+      const matches=(slot:StudioSlot,post:StudioPost|undefined)=>post && post.seriesKey===slot.seriesKey && JSON.stringify(post.countryEpisode??null)===JSON.stringify(slot.countryEpisode??null);
+      const posts=slots.map(slot=>{const old=previousById.get(slot.id);return old&&(lockedIds.has(slot.id)||matches(slot,old))?studioPostForFormat(old):this.normalize(slot,undefined,evidenceIds,[]);});
+      for(const old of previousById.values())if(lockedIds.has(old.id)&&!posts.some(p=>p.id===old.id))posts.push(studioPostForFormat(old));
       const pending=slots.filter(slot=>{
         const post=previousById.get(slot.id);
         // Default fills only unfinished writing, preserving review-only and ready packs.
         // An explicit Rewrite Day may rewrite reviewed content as well.
-        return replace || !hasFinishedWriting(post);
+        return !lockedIds.has(slot.id) && (replace || !matches(slot,post) || !hasFinishedWriting(post) || (post?.status!=='ready' && post?.editorial?.version!=='studio-editorial-v3'));
       });
       if (!pending.length) {
+        if(previous)await this.days.updateOne({date},{$set:{posts}});
         const ready=posts.filter(p=>p.status==='ready').length;
         return {date,status:ready===posts.length?'complete':'needs_attention',
           total:posts.length,ready,needsAttention:posts.length-ready,skippedAi:true};
       }
-      const maxCalls=envBound('HSAKAA_MEDIA_STUDIO_MAX_CALLS_PER_DAY',6,1,12);
-      const maxBudget=envBound('HSAKAA_MEDIA_STUDIO_OUTPUT_TOKEN_BUDGET',19000,2500,100000);
+      const maxCalls=envBound('HSAKAA_MEDIA_STUDIO_MAX_CALLS_PER_DAY',10,1,24);
+      const maxBudget=envBound('HSAKAA_MEDIA_STUDIO_OUTPUT_TOKEN_BUDGET',38000,2500,100000);
       let calls=0,outputReserved=0,inputTokens=0,outputTokens=0,reasoningTokens=0;
       let lastError='';
       const checkpoint=async(error='')=>{
@@ -324,7 +324,7 @@ export class MediaStudioService {
             maxCalls,maxOutputBudget:maxBudget}}},{upsert:true});
       };
       await this.days.updateOne({date},{$set:{posts,status:'generating',lastError:''}}, {upsert:true});
-      for (const slot of pending) {
+      for (const [pendingIndex,slot] of pending.entries()) {
         const index=posts.findIndex(p=>p.id===slot.id);
         if (index<0) continue;
         const limit=STUDIO_OUTPUT_CAPS[slot.format];
@@ -339,30 +339,44 @@ export class MediaStudioService {
           creativeDirection:selected?.creativeDirection,sourceTopics:selected?.sourceTopics,
           topicKeywords:selected?.topicKeywords};
         const references=recent.slice(0,16).map(({title,hook,seriesKey})=>({title,hook,seriesKey}));
-        const seen=[...historical,...posts.filter((p,i)=>i!==index&&hasFinishedWriting(p))
+        const slotRecent=recent.filter(p=>!slot.countryEpisode||p.countryEpisode?.number!==slot.countryEpisode.number);
+        const seen=[...slotRecent.map(p=>studioFingerprint(`${p.title} ${p.hook}`)),...posts.filter((p,i)=>i!==index&&hasFinishedWriting(p))
           .map(p=>studioFingerprint(`${p.title} ${p.hook}`))];
         let draft:Draft | undefined;
+        let best:StudioPost|undefined;
+        let feedback:string[]=[];
+        const history=[...slotRecent,...posts.filter((p,i)=>i!==index&&hasFinishedWriting(p)).map(p=>({...p,copy:studioBody(p)}))];
         let failure='';
-        // Retry ONLY truncated or empty structured responses, and never more than once.
-        for(let attempt=0;attempt<2;attempt++) {
-          if(calls>=maxCalls || outputReserved+limit>maxBudget) break;
+        // Bounded quality repair, not just transport retries.
+        for(let attempt=0;attempt<3;attempt++) {
+          const remaining=pending.slice(pendingIndex+1);
+          // Reserve one initial attempt for each later asset before spending on rewrites.
+          if(calls>=maxCalls || outputReserved+limit>maxBudget || (attempt>0&&(calls+1+remaining.length>maxCalls || outputReserved+limit+remaining.reduce((sum,s)=>sum+STUDIO_OUTPUT_CAPS[s.format],0)>maxBudget))) break;
           calls++;outputReserved+=limit;
           try {
             const answer=await this.ai.generateStructuredResponse<{posts:Draft[]}>({
               name:'hsakaa_media_studio_v7_asset',
               model:process.env.HSAKAA_MEDIA_STUDIO_MODEL || process.env.HSAKAA_MEDIA_MODEL || 'gpt-5.4-mini',
-              maxOutputTokens:limit,reasoningEffort:'low',verbosity:'low',
-              instructions:this.instructions()+`\nWRITE EXACTLY ONE ${slot.platform} ${slot.format} ASSET. Return exactly one posts[] element with the requested slotId. Do not write other slots. The content must be usable verbatim. ${slot.format==='text'?'TEXT POST ONLY: copy must begin exactly with the selected hook; leave all script and shooting fields EMPTY. Never generate a reel or video outline.':''} ${attempt?'Previous attempt was truncated; keep nonessential arrays concise while preserving the required publishable body.':''}`,
-              schema:this.schema(),
+              maxOutputTokens:limit,reasoningEffort:'medium',verbosity:'medium',
+              instructions:this.instructions()+`\nWRITE EXACTLY ONE ${slot.platform} ${slot.format} ASSET. Return exactly one posts[] element with the requested slotId. Do not write other slots. The content must be usable verbatim. ${slot.format==='text'?'TEXT POST ONLY: copy must begin exactly with the selected hook; leave all script and shooting fields EMPTY. Never generate a reel or video outline.':''} ${attempt?'Rewrite the weak points below, choose a fresh creative angle if duplicate, and keep the required body complete.':''}`,
+              schema:this.schema(slot),
               input:JSON.stringify({date,slot:slotInstructions,approvedContext:this.focusedContext(ctx,slot,selected),
-                previousPosts:references,verifiedTrends:trends.available?trends.entries.slice(0,6):[],
+                previousPosts:references,editorialFeedback:feedback,previousCandidate:best,verifiedTrends:trends.available?trends.entries.slice(0,6):[],
                 otherCurrentDayHooks:posts.filter((p,i)=>i!==index&&p.hook).map(p=>p.hook).slice(0,7)}),
             });
             inputTokens+=answer.usage.inputTokens;outputTokens+=answer.usage.outputTokens;
             reasoningTokens+=answer.usage.reasoningTokens;
             draft=answer.data?.posts?.find(p=>p.slotId===slot.id);
             if (!draft) throw new Error('AI did not return the requested slotId');
-            failure='';break;
+            failure='';
+            const candidate=this.normalize(slot,draft,evidenceIds,seen);
+            const editorial=reviewStudioPost(candidate,history);
+            if(candidate.evidenceId&&!evidenceIds.has(candidate.evidenceId)){editorial.pass=false;editorial.score=Math.min(editorial.score,6);editorial.issues.push('Source evidence ID is not approved');}
+            candidate.editorial=editorial;
+            if(!editorial.pass){candidate.status='needs_review';candidate.reason=[candidate.reason,...editorial.issues].filter(Boolean).join('; ');}
+            if(!best || (hasFinishedWriting(candidate)&&!hasFinishedWriting(best)) || (hasFinishedWriting(candidate)===hasFinishedWriting(best)&&editorial.score>(best.editorial?.score??0)))best=candidate;
+            feedback=[...editorial.issues,candidate.reason].filter(Boolean);
+            if(editorial.pass&&hasFinishedWriting(candidate))break;
           } catch(error) {
             failure=error instanceof Error?error.message:String(error);
             this.logger.warn(`Media Studio ${date} ${slot.id} (attempt ${attempt+1}): ${failure}`);
@@ -370,12 +384,12 @@ export class MediaStudioService {
             if(!/max_output_tokens|was empty|did not return the requested slotId/i.test(failure))break;
           }
         }
-        if (draft) {
-          const next=this.normalize(slot,draft,evidenceIds,seen);
-          const matchedTrend=matchVerifiedCreatorTrend(next.title, `${next.script} ${next.copy}`, trends);
+        if (best) {
+          const next=best;
+          const matchedTrend=matchVerifiedCreatorTrend(next.title, studioBody(next), trends);
           next.trend=matchedTrend?{status:'verified_signal',...matchedTrend}:{status:'evergreen'};
           // A bad AI response should not destroy an existing complete pack.
-          if(!hasFinishedWriting(next) && hasFinishedWriting(posts[index])) {
+          if(hasFinishedWriting(posts[index]) && (!hasFinishedWriting(next) || (posts[index].status==='ready' && next.status!=='ready') || (posts[index].editorial?.score??0)>(next.editorial?.score??0))) {
             posts[index]={...posts[index],reason:'Existing completed copy retained; replacement did not pass completeness checks'};
           } else {posts[index]=next;}
         } else if(!hasFinishedWriting(posts[index])) {
@@ -410,7 +424,7 @@ export class MediaStudioService {
     return results;
   }
 
-  /** One bounded rewrite request. Retains the original unless an independent
+  /** Up to three bounded rewrite requests. Retains the original unless an independent
    * assessment finds a meaningful editorial improvement. Never regenerates a day.
    */
   async improvePost(date:string,id:string) {
@@ -424,28 +438,37 @@ export class MediaStudioService {
       if(!old)throw new NotFoundException('Writing package not found');
       if(!hasFinishedWriting(old))throw new BadRequestException('Complete missing writing with Retry Unfinished before editorial improvement.');
       const [ctx,history]=await Promise.all([this.context(),this.recentCopy(date)]);
-      const eligible=history;
+      const eligible=[...history.filter(p=>!old.countryEpisode||p.countryEpisode?.number!==old.countryEpisode.number),...((original?.posts??[]) as unknown as StudioPost[]).filter(p=>p.id!==id&&p.title).map(p=>({...p,copy:studioBody(studioPostForFormat(p))}))];
       const before=reviewStudioPost(old,eligible);
+      if(isWorldSeries(old)&&!old.countryEpisode)throw new BadRequestException('Regenerate the legacy country draft to assign the correct episode.');
       if(before.pass)return {improved:false,post:old,editorial:before,reason:'Already meets independent editorial gate; no AI call made.'};
-      const slot:StudioSlot={id:old.id,date:old.date,platform:old.platform,format:old.format,seriesKey:old.seriesKey,seriesName:old.seriesName};
+      const slot:StudioSlot={id:old.id,date:old.date,platform:old.platform,format:old.format,seriesKey:old.seriesKey,seriesName:old.seriesName,countryEpisode:old.countryEpisode};
       const selected=(await this.series.activePortfolio()).find(x=>x.key===old.seriesKey);
       if(!selected || !selected.channels.includes(old.platform))throw new BadRequestException('Series is not active on this platform. Review the series assignment before rewriting.');
-      const output=await this.ai.generateStructuredResponse<{posts:Draft[]}>({
-        name:'hsakaa_media_studio_v7_editorial_single_rewrite',
-        model:process.env.HSAKAA_MEDIA_STUDIO_MODEL||process.env.HSAKAA_MEDIA_MODEL||'gpt-5.4-mini',
-        reasoningEffort:'low',verbosity:'low',maxOutputTokens:STUDIO_OUTPUT_CAPS[slot.format],
-        instructions:this.instructions()+`\nRevise ONLY this single package to fix these independent reviewer issues: ${before.issues.join(' | ')}. Maintain the factual evidence, intended series, and exactly one slotId. Return one complete package; no placeholder text.`,
-        schema:this.schema(),
-        input:JSON.stringify({date,slot,previous:old,approvedContext:this.focusedContext(ctx,slot,selected),
-          conflictingHistory:eligible.slice(0,12).map(h=>({title:h.title,hook:h.hook}))}),
-      });
-      const draft=output.data?.posts?.find(p=>p.slotId===id);
-      if(!draft)return {improved:false,post:old,editorial:before,reason:'Rewrite returned no usable package; original retained.'};
-      const rewritten=this.normalize(slot,draft,new Set(ctx.evidence.map(e=>e.id)),eligible.map(h=>studioFingerprint(`${h.title} ${h.hook}`)));
-      const after=reviewStudioPost(rewritten,eligible);
-      rewritten.editorial=after;
-      if(!hasFinishedWriting(rewritten)||after.score<before.score+0.2 || after.dimensions.originality<6)
-        return {improved:false,post:old,editorial:before,reason:'Rewrite did not measurably improve independent quality; original retained.'};
+      let best=old, bestReview=before;
+      let usage:Awaited<ReturnType<AiService['generateStructuredResponse']>>['usage']|undefined;
+      for(let attempt=0;attempt<3;attempt++){
+        const output=await this.ai.generateStructuredResponse<{posts:Draft[]}>({
+          name:'hsakaa_media_studio_v7_editorial_single_rewrite',
+          model:process.env.HSAKAA_MEDIA_STUDIO_MODEL||process.env.HSAKAA_MEDIA_MODEL||'gpt-5.4-mini',
+          reasoningEffort:'medium',verbosity:'medium',maxOutputTokens:STUDIO_OUTPUT_CAPS[slot.format],
+          instructions:this.instructions()+`\nRevise ONLY this package. Fix independent reviewer issues: ${bestReview.issues.join(' | ')}. Maintain the verified facts and exactly one slotId. No placeholders.`,
+          schema:this.schema(slot),
+          input:JSON.stringify({date,slot,previous:best,approvedContext:this.focusedContext(ctx,slot,selected),conflictingHistory:eligible.slice(0,12).map(h=>({title:h.title,hook:h.hook}))}),
+        });
+        usage=output.usage;
+        const draft=output.data?.posts?.find(p=>p.slotId===id);
+        if(!draft)break;
+        const candidate=this.normalize(slot,draft,new Set(ctx.evidence.map(e=>e.id)),eligible.map(h=>studioFingerprint(`${h.title} ${h.hook}`)));
+        const review=reviewStudioPost(candidate,eligible);
+        if(candidate.evidenceId&&!ctx.evidence.some(e=>e.id===candidate.evidenceId)){review.pass=false;review.score=Math.min(review.score,6);review.issues.push('Source evidence ID is not approved');}
+        candidate.editorial=review;
+        if(!review.pass){candidate.status='needs_review';candidate.reason=review.issues.join('; ');}
+        if(hasFinishedWriting(candidate)&&review.dimensions.originality>=8&&(review.score>bestReview.score||review.pass&&!bestReview.pass)){best=candidate;bestReview=review;}
+        if(bestReview.pass)break;
+      }
+      if(best===old||(!bestReview.pass&&bestReview.score<before.score+0.2))return {improved:false,post:old,editorial:before,reason:'Rewrite did not measurably improve independent quality; original retained.'};
+      const rewritten=best, after=bestReview;
       // Re-read immediately before writing so a concurrent update cannot silently
       // replace a more recent edit or an approved package.
       const record=await this.days.findOne({date});
@@ -458,7 +481,7 @@ export class MediaStudioService {
       record.markModified('posts');
       await record.save();
       return {improved:true,post:rewritten,editorial:after,previousScore:before.score,
-        usage:output.usage,reason:after.pass?'Passed independent editorial preflight':'Improved, but still needs editorial review'};
+        usage,reason:after.pass?'Passed independent editorial preflight':'Improved, but still needs editorial review'};
     } finally {this.generationJobs.delete(date);}
   }
 
@@ -474,12 +497,7 @@ export class MediaStudioService {
     for(const field of ['title','hook','script','copy','caption'] as const) {
       if(typeof change[field]==='string') post[field]=trim(change[field],field==='script'?15000:4000);
     }
-    // A legacy text entry may still have video fields in MongoDB. Strip them
-    // whenever writing is updated so they cannot leak back into production.
-    if(post.format==='text') {
-      post.script='';post.shotLocation='';post.shotList=[];post.slides=[];
-      post.cover='';post.caption='';
-    }
+    Object.assign(post,studioPostForFormat(post));
     if(change.status){
       if(!['ready','needs_review','needs_input'].includes(change.status))
         throw new BadRequestException('Invalid editorial status');
@@ -487,17 +505,18 @@ export class MediaStudioService {
       if(change.status==='ready'&&!hasFinishedWriting(post))
         throw new BadRequestException(post.format==='text'?'Complete the publishable text and opening hook before marking ready.':'Finish the script, caption, hook and production directions before marking ready.');
       if(change.status==='ready') {
+        if(isWorldSeries(post)&&!post.countryEpisode)throw new BadRequestException('Regenerate the legacy country draft to assign the correct episode.');
         const [history,ctx]=await Promise.all([this.recentCopy(date),this.context()]);
         if(post.evidenceId && !ctx.evidence.some(e=>e.id===post.evidenceId))
           throw new BadRequestException('Source evidence is not currently approved; cannot mark writing ready.');
-        const editorial=reviewStudioPost(post,history);
+        const editorial=reviewStudioPost(post,[...history.filter(p=>!post.countryEpisode||p.countryEpisode?.number!==post.countryEpisode.number),...posts.filter(p=>p.id!==id&&p.title).map(p=>({...p,copy:studioBody(studioPostForFormat(p))}))]);
         post.editorial=editorial;
         if(!editorial.pass) throw new BadRequestException(`Editorial gate ${editorial.score}/10: ${editorial.issues.slice(0,3).join('; ')}. Improve the ${post.format==='text'?'publishable text':'script'} first.`);
       }
       post.status=change.status as StudioPost['status'];
       post.reason=change.status==='ready'?'Owner marked writing ready; publishing still requires approval':post.reason;
     }
-    post.fingerprint=studioFingerprint(`${post.title} ${post.hook} ${post.script||post.copy}`);
+    post.fingerprint=studioFingerprint(`${post.title} ${post.hook} ${studioBody(post)}`);
     if(change.status!=='ready'){
       post.editorial=reviewStudioPost(post);
       if(post.status==='ready'&&!post.editorial.pass){post.status='needs_review';post.reason=post.editorial.issues.join('; ');}
