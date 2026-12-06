@@ -1,6 +1,7 @@
 import { BadRequestException, Injectable, Logger, NotFoundException } from '@nestjs/common';
 import { InjectModel } from '@nestjs/mongoose';
 import { Model } from 'mongoose';
+import { randomUUID } from 'crypto';
 import { AiService } from '../ai/ai.service';
 import { MediaSeriesService } from './media-series.service';
 import { MediaPresenceService } from './media-presence.service';
@@ -26,9 +27,16 @@ type Draft = {
 const trim = (v: unknown, max = 5000) => typeof v === 'string' ? v.trim().slice(0,max) : '';
 const VIDEO = new Set(['reel','short','long_video']);
 const STUDIO_OUTPUT_CAPS: Record<StudioSlot['format'], number> = {
-  story: 1650, image: 1650, text: 1900, reel: 2900,
-  short: 2900, carousel: 4000, long_video: 7600,
+  story: 4000, image: 4000, text: 4500, reel: 6500,
+  short: 6500, carousel: 8000, long_video: 10000,
 };
+// The AI service permits at most 12,000 output tokens, including reasoning.
+export function studioAttemptSettings(format:StudioSlot['format'], attempt:number) {
+  return {maxOutputTokens:Math.min(12000,Math.ceil(STUDIO_OUTPUT_CAPS[format]*(1+attempt*0.5))),
+    reasoningEffort: (attempt===0 && format==='long_video'?'medium':'low') as 'low'|'medium'};
+}
+type GenerationResult = {date:string;status:string;total?:number;ready?:number;written?:number;unfinished?:number;retained?:number;error?:string};
+type StudioGenerationJob = {id:string;mode:'fill'|'rewrite';dates:string[];status:'running'|'finished';currentDate:string|null;results:GenerationResult[]};
 const envBound = (name:string, fallback:number, low:number, high:number):number => {
   const value=Number(process.env[name]);
   return Number.isInteger(value) && value>=low && value<=high ? value : fallback;
@@ -48,6 +56,7 @@ const hasFinishedWriting=(post:StudioPost | undefined):boolean => {
 export class MediaStudioService {
   private readonly logger = new Logger(MediaStudioService.name);
   private readonly generationJobs = new Set<string>();
+  private currentJob:StudioGenerationJob|null=null;
   constructor(
     @InjectModel(MediaStudioDay.name) private readonly days: Model<MediaStudioDay>,
     @InjectModel(MediaPublication.name) private readonly publications: Model<MediaPublication>,
@@ -70,7 +79,7 @@ export class MediaStudioService {
 
   async overview() {
     const today = studioLocalDate();
-    const dates = Array.from({length:8},(_,i)=>studioAddDays(today,i));
+    const dates = Array.from({length:7},(_,i)=>studioAddDays(today,i));
     const [active, records] = await Promise.all([
       this.series.activePortfolio(),
       this.days.find({date:{$in:dates}}).lean(),
@@ -81,7 +90,7 @@ export class MediaStudioService {
     const requiredChannels=['instagram','youtube','linkedin','x'];
     const missingChannels=requiredChannels.filter(ch=>!active.some(s=>s.channels.includes(ch)));
     return {
-      today, through: dates[7], activeSeriesCount: active.length,
+      today, through: dates[6], activeSeriesCount: active.length,
       seriesReady: active.length>=5 && active.length<=8 && missingChannels.length===0,
       missingRequiredChannels:missingChannels,
       minActive:5, maxActive:8,
@@ -274,6 +283,8 @@ export class MediaStudioService {
   async generateDate(date: string, replace = false) {
     this.ensureDate(date);
     if (this.generationJobs.has(date)) return {date,status:'generating',message:'Already generating'};
+    this.generationJobs.add(date);
+    try {
     const series=await this.series.activePortfolio();
     if (series.length<5 || series.length>8)
       throw new BadRequestException('Activate 5–8 series in Series Studio before generating content');
@@ -290,8 +301,6 @@ export class MediaStudioService {
     if (!slots.length) throw new BadRequestException('No selected series can publish on the supported platforms');
     const missingChannels=['instagram','youtube','linkedin','x'].filter(ch=>!series.some(s=>s.channels.includes(ch)));
     if (missingChannels.length) throw new BadRequestException(`Required weekly platforms have no active series: ${missingChannels.join(', ')}. Enable these platforms on an active series.`);
-    this.generationJobs.add(date);
-    try {
       const previous=await this.days.findOne({date}).lean();
       const previousById=new Map(((previous?.posts??[]) as unknown as StudioPost[]).map(p=>[p.id,p]));
       const [ctx,recent,trends]=await Promise.all([this.context(),this.recentCopy(date),
@@ -307,15 +316,16 @@ export class MediaStudioService {
         return !lockedIds.has(slot.id) && (replace || !matches(slot,post) || !hasFinishedWriting(post) || (post?.status!=='ready' && post?.editorial?.version!=='studio-editorial-v3'));
       });
       if (!pending.length) {
-        if(previous)await this.days.updateOne({date},{$set:{posts}});
         const ready=posts.filter(p=>p.status==='ready').length;
+        if(previous)await this.days.updateOne({date},{$set:{posts,status:ready===posts.length?'complete':'needs_attention',lastError:''}});
         return {date,status:ready===posts.length?'complete':'needs_attention',
-          total:posts.length,ready,needsAttention:posts.length-ready,skippedAi:true};
+          total:posts.length,ready,written:posts.filter(hasFinishedWriting).length,unfinished:posts.filter(p=>!hasFinishedWriting(p)).length,retained:0,needsAttention:posts.length-ready,skippedAi:true};
       }
-      const maxCalls=envBound('HSAKAA_MEDIA_STUDIO_MAX_CALLS_PER_DAY',10,1,24);
-      const maxBudget=envBound('HSAKAA_MEDIA_STUDIO_OUTPUT_TOKEN_BUDGET',38000,2500,100000);
+      const maxCalls=envBound('HSAKAA_MEDIA_STUDIO_MAX_CALLS_PER_DAY',18,1,30);
+      const maxBudget=envBound('HSAKAA_MEDIA_STUDIO_OUTPUT_TOKEN_BUDGET',150000,2500,250000);
       let calls=0,outputReserved=0,inputTokens=0,outputTokens=0,reasoningTokens=0;
-      let lastError='';
+      const unresolved:string[]=[];
+      let retained=0;
       const checkpoint=async(error='')=>{
         const ready=posts.filter(p=>p.status==='ready').length;
         await this.days.updateOne({date},{$set:{posts,generatedAt:new Date(),
@@ -330,7 +340,9 @@ export class MediaStudioService {
         const limit=STUDIO_OUTPUT_CAPS[slot.format];
         if(calls>=maxCalls || outputReserved+limit>maxBudget){
           if(!hasFinishedWriting(posts[index])) posts[index]={...posts[index],status:'writing_failed',source:'not_generated',
-            reason:'Writing budget reached. Resume this asset with Fill Missing Days.'};
+            reason:'Configured writing budget reached. Use Generate All 7 Days or Complete Missing Writing to resume.'};
+          if(!hasFinishedWriting(posts[index]))unresolved.push(`${slot.platform} ${slot.format}: configured writing budget reached`);
+          else retained++;
           await checkpoint('Writing budget reached; completed packs were saved.');
           continue;
         }
@@ -344,24 +356,26 @@ export class MediaStudioService {
           .map(p=>studioFingerprint(`${p.title} ${p.hook}`))];
         let draft:Draft | undefined;
         let best:StudioPost|undefined;
-        let feedback:string[]=[];
+        let feedback:string[]=replace&&hasFinishedWriting(posts[index])?['Create a genuinely different subject or narrative angle from the existing package (keep the assigned country if any).']:[];
         const history=[...slotRecent,...posts.filter((p,i)=>i!==index&&hasFinishedWriting(p)).map(p=>({...p,copy:studioBody(p)}))];
         let failure='';
         // Bounded quality repair, not just transport retries.
         for(let attempt=0;attempt<3;attempt++) {
           const remaining=pending.slice(pendingIndex+1);
+          const settings=studioAttemptSettings(slot.format,attempt);
+          const attemptLimit=settings.maxOutputTokens;
           // Reserve one initial attempt for each later asset before spending on rewrites.
-          if(calls>=maxCalls || outputReserved+limit>maxBudget || (attempt>0&&(calls+1+remaining.length>maxCalls || outputReserved+limit+remaining.reduce((sum,s)=>sum+STUDIO_OUTPUT_CAPS[s.format],0)>maxBudget))) break;
-          calls++;outputReserved+=limit;
+          if(calls>=maxCalls || outputReserved+attemptLimit>maxBudget || (attempt>0&&(calls+1+remaining.length>maxCalls || outputReserved+attemptLimit+remaining.reduce((sum,s)=>sum+STUDIO_OUTPUT_CAPS[s.format],0)>maxBudget))) break;
+          calls++;outputReserved+=attemptLimit;
           try {
             const answer=await this.ai.generateStructuredResponse<{posts:Draft[]}>({
               name:'hsakaa_media_studio_v7_asset',
               model:process.env.HSAKAA_MEDIA_STUDIO_MODEL || process.env.HSAKAA_MEDIA_MODEL || 'gpt-5.4-mini',
-              maxOutputTokens:limit,reasoningEffort:'medium',verbosity:'medium',
+              ...settings,verbosity:'low',
               instructions:this.instructions()+`\nWRITE EXACTLY ONE ${slot.platform} ${slot.format} ASSET. Return exactly one posts[] element with the requested slotId. Do not write other slots. The content must be usable verbatim. ${slot.format==='text'?'TEXT POST ONLY: copy must begin exactly with the selected hook; leave all script and shooting fields EMPTY. Never generate a reel or video outline.':''} ${attempt?'Rewrite the weak points below, choose a fresh creative angle if duplicate, and keep the required body complete.':''}`,
               schema:this.schema(slot),
               input:JSON.stringify({date,slot:slotInstructions,approvedContext:this.focusedContext(ctx,slot,selected),
-                previousPosts:references,editorialFeedback:feedback,previousCandidate:best,verifiedTrends:trends.available?trends.entries.slice(0,6):[],
+                previousPosts:references,editorialFeedback:feedback,previousCandidate:best,previousPackage:replace&&hasFinishedWriting(posts[index])?posts[index]:undefined,verifiedTrends:trends.available?trends.entries.slice(0,6):[],
                 otherCurrentDayHooks:posts.filter((p,i)=>i!==index&&p.hook).map(p=>p.hook).slice(0,7)}),
             });
             inputTokens+=answer.usage.inputTokens;outputTokens+=answer.usage.outputTokens;
@@ -374,54 +388,88 @@ export class MediaStudioService {
             if(candidate.evidenceId&&!evidenceIds.has(candidate.evidenceId)){editorial.pass=false;editorial.score=Math.min(editorial.score,6);editorial.issues.push('Source evidence ID is not approved');}
             candidate.editorial=editorial;
             if(!editorial.pass){candidate.status='needs_review';candidate.reason=[candidate.reason,...editorial.issues].filter(Boolean).join('; ');}
+            if(replace&&hasFinishedWriting(posts[index])&&candidate.fingerprint===posts[index].fingerprint){feedback=['The result repeated the original. Create a different angle, opening and ending.'];continue;}
             if(!best || (hasFinishedWriting(candidate)&&!hasFinishedWriting(best)) || (hasFinishedWriting(candidate)===hasFinishedWriting(best)&&editorial.score>(best.editorial?.score??0)))best=candidate;
             feedback=[...editorial.issues,candidate.reason].filter(Boolean);
             if(editorial.pass&&hasFinishedWriting(candidate))break;
           } catch(error) {
             failure=error instanceof Error?error.message:String(error);
+            outputTokens+=Number(failure.match(/outputTokens=(\d+)/)?.[1]??0);
+            reasoningTokens+=Number(failure.match(/reasoningTokens=(\d+)/)?.[1]??0);
+            feedback=[...feedback,'Previous response was incomplete. Return only the requested schema, compact directions, and the complete publishable body.'];
             this.logger.warn(`Media Studio ${date} ${slot.id} (attempt ${attempt+1}): ${failure}`);
             // Most invalid responses are not recoverable by repeating the same prompt.
-            if(!/max_output_tokens|was empty|did not return the requested slotId/i.test(failure))break;
+            if(!/max_output_tokens|was empty|was not valid JSON|did not return the requested slotId|timeout|timed out|429|5\d\d|connection/i.test(failure))break;
           }
         }
-        if (best) {
+        if (best && hasFinishedWriting(best)) {
           const next=best;
           const matchedTrend=matchVerifiedCreatorTrend(next.title, studioBody(next), trends);
           next.trend=matchedTrend?{status:'verified_signal',...matchedTrend}:{status:'evergreen'};
           // A bad AI response should not destroy an existing complete pack.
-          if(hasFinishedWriting(posts[index]) && (!hasFinishedWriting(next) || (posts[index].status==='ready' && next.status!=='ready') || (posts[index].editorial?.score??0)>(next.editorial?.score??0))) {
-            posts[index]={...posts[index],reason:'Existing completed copy retained; replacement did not pass completeness checks'};
+          if(hasFinishedWriting(posts[index]) && !(replace&&next.editorial?.pass) && ((posts[index].status==='ready' && next.status!=='ready') || (posts[index].editorial?.score??0)>(next.editorial?.score??0))) {
+            retained++;
+            // Keep the original content and editorial status unchanged.
           } else {posts[index]=next;}
         } else if(!hasFinishedWriting(posts[index])) {
           posts[index]={...posts[index],status:'writing_failed',source:'not_generated',
-            reason:failure?`Technical writing failure (retry this asset): ${failure.slice(0,220)}`:
-              'Writing was limited by the per-day budget. Resume this asset.'};
-        }
-        if(failure)lastError=failure;
-        await checkpoint(failure ? 'Some writing remains unfinished. Completed packages were saved.':'');
+            reason:failure?'AI response could not be completed after automatic retries. Use Complete Missing Writing to resume.':
+              'AI did not return a complete platform-native package. Retry this asset.'};
+          unresolved.push(`${slot.platform} ${slot.format}: ${failure?'AI response incomplete or unavailable':'required writing fields incomplete'}`);
+        } else {retained++;}
+        await checkpoint(unresolved.length ? 'Some writing remains unfinished. Completed packages were saved.':'');
       }
       const ready=posts.filter(p=>p.status==='ready').length;
-      await checkpoint(lastError?`Some assets could not be written: ${lastError.slice(0,300)}`:'');
+      const unfinished=posts.filter(p=>!hasFinishedWriting(p)).length;
+      const error=unfinished?`Writing unfinished: ${unresolved.join('; ')||`${unfinished} protected or incomplete packages`}`:'';
+      await checkpoint(error);
       return {date,status:ready===posts.length?'complete':'needs_attention',
-        total:posts.length,ready,needsAttention:posts.length-ready,calls,
-        ...(lastError?{error:lastError}:{})};
+        total:posts.length,ready,written:posts.length-unfinished,unfinished,retained,needsAttention:posts.length-ready,calls,
+        ...(error?{error}:{})};
     } finally {this.generationJobs.delete(date);}
   }
 
-  async generateRolling() {
+  generationStatus() { return {job:this.currentJob}; }
+
+  assertWritingIdle() {
+    if(this.currentJob?.status==='running'||this.generationJobs.size)
+      throw new BadRequestException('Writing is already running. Check generation progress before starting another operation.');
+  }
+
+  // HTTP starts a server-side job immediately; each date persists its own checkpoints.
+  // This state is process-local. After a restart, Fill Missing resumes persisted work.
+  startGeneration(date?:string,replace=false) {
+    if(date!==undefined)this.ensureDate(date);
+    this.assertWritingIdle();
     const today=studioLocalDate();
-    const results: Array<{date:string;status:string}>=[];
-    for(let i=0;i<8;i++){
-      const date=studioAddDays(today,i);
-      try {
-        const result=await this.generateDate(date);
-        results.push({date,status:result.status});
-      } catch(error) {
-        this.logger.error(`Media Studio ${date}: ${error instanceof Error ?error.message:String(error)}`);
-        results.push({date,status:'error'});
+    const job:StudioGenerationJob={id:randomUUID(),mode:replace?'rewrite':'fill',
+      dates:date?[date]:Array.from({length:7},(_,i)=>studioAddDays(today,i)),status:'running',currentDate:null,results:[]};
+    this.currentJob=job;
+    void this.executeGeneration(job);
+    return job;
+  }
+
+  private async executeGeneration(job:StudioGenerationJob) {
+    try {
+      for(const date of job.dates){
+        job.currentDate=date;
+        try {
+          const result=await this.generateDate(date,job.mode==='rewrite');
+          job.results.push(result);
+        } catch(error) {
+          const message=error instanceof Error?error.message:String(error);
+          this.logger.error(`Media Studio ${date}: ${message}`);
+          job.results.push({date,status:'error',error:message});
+        }
       }
-    }
-    return results;
+    } finally {job.currentDate=null;job.status='finished';}
+  }
+
+  async generateRolling() {
+    if(this.currentJob?.status==='running'||this.generationJobs.size)return [];
+    const job=this.startGeneration();
+    // Scheduled calls also use the same job coordinator; the work is executed once.
+    return job;
   }
 
   /** Up to three bounded rewrite requests. Retains the original unless an independent
@@ -429,7 +477,7 @@ export class MediaStudioService {
    */
   async improvePost(date:string,id:string) {
     this.ensureDate(date);
-    if(this.generationJobs.has(date))throw new BadRequestException('This date is already being written. Retry after it finishes.');
+    if(this.generationJobs.has(date)||this.currentJob?.status==='running')throw new BadRequestException('Writing is already running. Retry after it finishes.');
     this.generationJobs.add(date);
     try {
       const original=await this.days.findOne({date}).lean();
@@ -448,16 +496,22 @@ export class MediaStudioService {
       let best=old, bestReview=before;
       let usage:Awaited<ReturnType<AiService['generateStructuredResponse']>>['usage']|undefined;
       for(let attempt=0;attempt<3;attempt++){
-        const output=await this.ai.generateStructuredResponse<{posts:Draft[]}>({
+        let output:Awaited<ReturnType<AiService['generateStructuredResponse']>>;
+        try { output=await this.ai.generateStructuredResponse<{posts:Draft[]}>({
           name:'hsakaa_media_studio_v7_editorial_single_rewrite',
           model:process.env.HSAKAA_MEDIA_STUDIO_MODEL||process.env.HSAKAA_MEDIA_MODEL||'gpt-5.4-mini',
-          reasoningEffort:'medium',verbosity:'medium',maxOutputTokens:STUDIO_OUTPUT_CAPS[slot.format],
+          ...studioAttemptSettings(slot.format,attempt),verbosity:'low',
           instructions:this.instructions()+`\nRevise ONLY this package. Fix independent reviewer issues: ${bestReview.issues.join(' | ')}. Maintain the verified facts and exactly one slotId. No placeholders.`,
           schema:this.schema(slot),
           input:JSON.stringify({date,slot,previous:best,approvedContext:this.focusedContext(ctx,slot,selected),conflictingHistory:eligible.slice(0,12).map(h=>({title:h.title,hook:h.hook}))}),
-        });
+        }); } catch(error) {
+          const message=error instanceof Error?error.message:String(error);
+          this.logger.warn(`Media Studio rewrite ${id}: ${message}`);
+          if(!/max_output_tokens|was empty|was not valid JSON|timeout|timed out|429|5\d\d|connection/i.test(message))throw error;
+          continue;
+        }
         usage=output.usage;
-        const draft=output.data?.posts?.find(p=>p.slotId===id);
+        const draft=(output.data as {posts:Draft[]})?.posts?.find(p=>p.slotId===id);
         if(!draft)break;
         const candidate=this.normalize(slot,draft,new Set(ctx.evidence.map(e=>e.id)),eligible.map(h=>studioFingerprint(`${h.title} ${h.hook}`)));
         const review=reviewStudioPost(candidate,eligible);
@@ -487,6 +541,7 @@ export class MediaStudioService {
 
   async updatePost(date:string, id:string, change: { status?:string; title?:string; hook?:string; script?:string; copy?:string; caption?:string }) {
     this.ensureDate(date);
+    if(this.generationJobs.has(date)||this.currentJob?.status==='running')throw new BadRequestException('Writing is already running. Retry after it finishes.');
     const record=await this.days.findOne({date});
     if(!record) throw new NotFoundException('Media day not found');
     const posts=record.posts as unknown as StudioPost[];

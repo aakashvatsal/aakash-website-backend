@@ -88,7 +88,7 @@ export class MediaStudioReleaseService {
 
   async overview() {
     const today=studioLocalDate();
-    const dates=Array.from({length:8},(_,i)=>studioAddDays(today,i));
+    const dates=Array.from({length:7},(_,i)=>studioAddDays(today,i));
     const days=await this.days.find({date:{$in:dates}}).select('date posts').lean();
     const slots=days.flatMap(d=>((d.posts??[]) as unknown as StudioPost[])
       .map(p=>({key:MediaStudioReleaseService.key(d.date,p.id),date:d.date,id:p.id,
@@ -97,7 +97,7 @@ export class MediaStudioReleaseService {
     const publications=keys.length?await this.publications.find({'metadata.studioKey':{$in:keys}})
       .select('_id metadata status productionStatus deliveryStatus scheduledAt publishedAt manualPublishCompletedAt externalPostUrl').lean():[];
     const linked=new Map(publications.map(p=>[String(p.metadata?.studioKey),p]));
-    return {today,through:dates[7],packages:slots.map(slot=>{
+    return {today,through:dates[6],packages:slots.map(slot=>{
       const pub=linked.get(slot.key);
       return {...slot,publicationId:pub?String(pub._id):null,
         productionStatus:pub?.productionStatus??'not_started',

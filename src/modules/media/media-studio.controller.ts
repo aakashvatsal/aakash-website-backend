@@ -10,10 +10,15 @@ export class MediaStudioController {
   @Get() overview() { return this.studio.overview(); }
   @Get('release') releaseOverview() { return this.release.overview(); }
   @Get('release/analytics') releaseAnalytics() { return this.release.analytics(); }
-  @Post('posts/:date/:id/handoff') handoff(@Param('date') date:string,@Param('id') id:string) {return this.release.handoff(date,id);}
+  @Post('posts/:date/:id/handoff') handoff(@Param('date') date:string,@Param('id') id:string) {this.studio.assertWritingIdle();return this.release.handoff(date,id);}
   @Get('growth') growth() { return this.studio.growth(); }
+  @Get('generation') generationStatus() { return this.studio.generationStatus(); }
+  @Post('generation') startGeneration(@Body() body:{date?:string;replace?:boolean}={}) {
+    return this.studio.startGeneration(body.date,body.replace===true);
+  }
   @Post('generate') generate(@Body() body: {date?:string;replace?:boolean}={}) {
-    return body.date ? this.studio.generateDate(body.date,body.replace===true) : this.studio.generateRolling();
+    if(body.date){this.studio.assertWritingIdle();return this.studio.generateDate(body.date,body.replace===true);}
+    return this.studio.startGeneration(undefined,body.replace===true);
   }
   @Post('posts/:date/:id/improve')
   improve(@Param('date') date:string,@Param('id') id:string) {return this.studio.improvePost(date,id);}

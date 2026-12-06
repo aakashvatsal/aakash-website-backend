@@ -35,6 +35,23 @@ describe('Media Studio V7.2 per-asset recovery',()=>{
       slides:[{headline:'A surprising mistake',copy:'The practice detail surprised me.',visual:'Show the real practice object'}],cover:'A surprising mistake',caption:'The actual difference is visible.',hashtags:[],
       pinnedComment:'What changed?',evidenceId:'',storyArc:'The decision and its consequence'};
   }
+  it('recovers a reasoning-only token exhaustion with a larger cap and clears the stale error',async()=>{
+    const slots=studioBuildSlots(date,active);
+    let first=0;
+    ai.mockImplementation(async({input,maxOutputTokens,reasoningEffort}:any)=>{
+      const requested=JSON.parse(input).slot.id;
+      if(requested===slots[0].id&&first++===0) {
+        expect(maxOutputTokens).toBe(4000);expect(reasoningEffort).toBe('low');
+        throw new Error('AI structured response did not complete: max_output_tokens. outputTokens=4000 reasoningTokens=4000');
+      }
+      return {data:{posts:[draftFor(requested)]},usage:{inputTokens:25,outputTokens:120,reasoningTokens:5}};
+    });
+    await service.generateDate(date);
+    expect(ai.mock.calls[1][0].maxOutputTokens).toBe(6000);
+    expect(stored[date].posts[0].status).not.toBe('writing_failed');
+    expect(stored[date].lastError).not.toContain('max_output_tokens');
+    expect(stored[date].generationUsage.reasoningTokens).toBeGreaterThanOrEqual(4000);
+  });
   it('checkpoints completed scripts and isolates truncated responses without fake Needs Input',async()=>{
     const slots=studioBuildSlots(date,active);
     expect(slots.length).toBeGreaterThanOrEqual(2);

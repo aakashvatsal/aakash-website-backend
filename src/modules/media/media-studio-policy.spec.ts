@@ -9,8 +9,8 @@ describe('Media Studio V7 invariants',()=>{
     {key:'books',name:'Reading',channels:['linkedin','instagram']},
     {key:'life',name:'Life',channels:['whatsapp','instagram']},
   ];
-  it('keeps an eight-date today + seven future range',()=>{
-    expect(studioAddDays('2026-11-02',7)).toBe('2026-11-09');
+  it('keeps a seven-date today + six future range',()=>{
+    expect(studioAddDays('2026-11-02',6)).toBe('2026-11-08');
     expect(studioLocalDate(new Date('2026-11-02T21:00:00Z'))).toBe('2026-11-03');
   });
   it('keeps selected platforms authoritative on each date',()=>{
