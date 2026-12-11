@@ -1,4 +1,4 @@
-import { reviewStudioPost } from './media-studio-editorial';
+import { technicalStudioReview as reviewStudioPost } from './media-studio-editorial';
 import { StudioPost } from './media-studio-policy';
 
 const hook='The coach had thirty names open, but the attendance button froze.';
@@ -12,7 +12,7 @@ const grounded:StudioPost={
   evidenceId:'approved-academy-observation',status:'needs_review',reason:'',source:'ai',fingerprint:'',
 };
 
-describe('Media Studio independent editorial gate',()=>{
+describe('Media Studio legacy structural preflight (not creative approval)',()=>{
   it('passes a specific, evidence-backed, progressive, spoken script',()=>{
     const result=reviewStudioPost(grounded);
     expect(result.score).toBeGreaterThanOrEqual(8.5);
@@ -58,4 +58,11 @@ describe('Media Studio independent editorial gate',()=>{
     expect(result.pass).toBe(false);
     expect(result.dimensions.authenticity).toBeLessThan(7.5);
   });
+});
+
+describe('Mumbai-based World A to Z',()=>{
+  const world={...grounded,seriesKey:'world-a-to-z',seriesName:'World A to Z',countryEpisode:{number:1,country:'Afghanistan'},title:'Afghanistan through a map'};
+  it('blocks a false personal visit even with an evidence id',()=>{const result=reviewStudioPost({...world,script:`${hook} I landed in Afghanistan. ${grounded.script}`});expect(result.pass).toBe(false);expect(result.issues.join(' ')).toMatch(/filmed from Mumbai/);});
+  it('blocks destination-only shooting locations',()=>{const result=reviewStudioPost({...world,shotLocation:'Afghanistan, Kabul market'});expect(result.pass).toBe(false);expect(result.issues.join(' ')).toMatch(/filmed from Mumbai/);});
+  it('does not reject desk-based map and labelled archive footage as travel',()=>{const result=reviewStudioPost({...world,shotLocation:'Mumbai home desk',script:`${hook} Look at a map of Afghanistan. ${grounded.script}`,shotList:[{time:'00:00',shot:'Map of Afghanistan',direction:'Film the printed map on the Mumbai desk'},{time:'00:08',shot:'Archive visual',direction:'Use licensed archival footage with attribution'}]});expect(result.issues.join(' ')).not.toMatch(/filmed from Mumbai/);});
 });

@@ -1,0 +1,52 @@
+import type { IndianFinancials, IndianPeriod } from './wealth-indian';
+const finite=(v:unknown):v is number=>typeof v==='number'&&Number.isFinite(v);
+const pos=(v:unknown):v is number=>finite(v)&&v>0;
+const obj=(v:unknown):Record<string,unknown>=>v&&typeof v==='object'&&!Array.isArray(v)?v as Record<string,unknown>:{};
+const n=(v:unknown)=>finite(v)?v:typeof v==='string'&&/^[-+]?\d+(\.\d+)?$/.test(v.trim())&&Number.isFinite(Number(v))?Number(v):null;
+const nameKey=(v:string)=>v.toLowerCase().replace(/\b(limited|ltd|corporation|corp)\b/g,'').replace(/[^a-z0-9]/g,'');
+const median=(xs:number[])=>{const a=[...xs].sort((x,y)=>x-y);return a.length?a.length%2?a[(a.length-1)/2]:(a[a.length/2-1]+a[a.length/2])/2:null;};
+const clamp=(v:number,min:number,max:number)=>Math.max(min,Math.min(max,v));
+export type ProviderPeer={name:string;ticker:string|null;pe:number|null;pb:number|null;roe:number|null;roe5y:number|null;margin:number|null;marketCap:number|null};
+export function normalizePeers(raw:unknown,issuer:unknown):ProviderPeer[]{const seen=new Set<string>(),rows:ProviderPeer[]=[];for(const x of (Array.isArray(raw)?raw:[]).slice(0,30)){const p=obj(x);if(typeof p.companyName!=='string'||!p.companyName.trim())continue;const name=p.companyName.trim().slice(0,150),key=nameKey(name);if(!key||seen.has(key)||key===nameKey(typeof issuer==='string'?issuer:''))continue;seen.add(key);rows.push({name,ticker:typeof p.tickerId==='string'?p.tickerId.slice(0,40):null,pe:n(p.priceToEarningsValueRatio),pb:n(p.priceToBookValueRatio),roe:n(p.returnOnAverageEquityTrailing12Month),roe5y:n(p.returnOnAverageEquity5YearAverage),margin:n(p.netProfitMarginPercentTrailing12Month),marketCap:n(p.marketCap)});}return rows;}
+export function dcfValue(cash:number,growth:number,discount:number,terminal:number){if(!pos(cash)||!finite(growth)||growth<=-1||!finite(discount)||!finite(terminal)||discount<=terminal||terminal<=-1)return null;let pv=0,f=cash;for(let i=1;i<=5;i++){f*=1+growth;pv+=f/(1+discount)**i;}const v=pv+f*(1+terminal)/(discount-terminal)/(1+discount)**5;return pos(v)?v:null;}
+export function impliedGrowth(cash:number,price:number,discount=.13,terminal=.035){if(!pos(cash)||!pos(price))return null;let lo=-.5,hi=1;const low=dcfValue(cash,lo,discount,terminal),high=dcfValue(cash,hi,discount,terminal);if(low===null||high===null||price<low||price>high)return null;for(let i=0;i<64;i++){const mid=(lo+hi)/2;if(dcfValue(cash,mid,discount,terminal)!<price)lo=mid;else hi=mid;}return (lo+hi)/2*100;}
+const identity=(p:IndianPeriod|undefined)=>!!p&&pos(p.shares)&&pos(p.weightedShares)&&finite(p.dilutedProfit)&&finite(p.eps)&&Math.abs(p.dilutedProfit/p.weightedShares-p.eps)<=Math.max(.03,Math.abs(p.eps)*.025)&&Math.abs(p.weightedShares/p.shares-1)<=.05;
+const consecutive=(ps:IndianPeriod[],months:number)=>ps.every((p,i)=>!i||((+ps[i-1].end.slice(0,4)-+p.end.slice(0,4))*12 + +ps[i-1].end.slice(5,7)-+p.end.slice(5,7)===months));
+export type Scenario={method:string;conservative:number;base:number;optimistic:number;marginOfSafety:number;entry:number;assumptions:string;metric:{value:number;periodEnd:string;sourceUrl:string}};
+type Inputs={classification:string;eps:number|null;roe:number|null;book:number|null;priceToBook:number|null;pe:number|null;ttmFreePerShare:number|null;shareGrowth:number|null;debtChange:number|null;quarterRevenueGrowth:number|null;scenario:Scenario|null;stale:boolean;conflict:boolean};
+export function investmentIntelligence(data:IndianFinancials,s:Inputs,price:number|null){
+ const annual=data.periods.filter(p=>p.type==='Annual'&&p.incomeMonths===12).slice(0,3),qs=data.periods.filter(p=>p.type==='Interim'&&p.incomeMonths===3).slice(0,4),q=qs[0];const valid=!s.stale&&!s.conflict&&!!q;const peers=valid?(data.peers??[]):[];
+ const peValues=peers.map(p=>p.pe).filter((v):v is number=>pos(v)&&v<=150),pbValues=peers.map(p=>p.pb).filter((v):v is number=>pos(v)&&v<=50),roeValues=peers.map(p=>p.roe).filter((v):v is number=>finite(v)&&v>=-100&&v<=100);
+ const peerPe=peValues.length>=3?median(peValues):null,peerPb=pbValues.length>=3?median(pbValues):null,peerRoe=roeValues.length>=3?median(roeValues):null;
+ const peer={count:peers.length,peCount:peValues.length,pbCount:pbValues.length,roeCount:roeValues.length,medianPe:peerPe,medianPb:peerPb,medianRoe:peerRoe,peDiscount:pos(s.pe)&&pos(peerPe)?(1-s.pe/peerPe)*100:null,roePercentile:finite(s.roe)&&roeValues.length>=3?100*roeValues.reduce((a,v)=>a+(v<s.roe!?1:v===s.roe?0.5:0),0)/roeValues.length:null,rows:peers,note:'Provider-supplied peers, not identity- or period-verified; may include different business models. Median uses positive P/E ≤150 and P/B ≤50; ROE within ±100%. Not a researched peer rank or allocation input.'};
+ const methods:{name:string;value:number;note:string}[]=[];const warnings:string[]=[];
+ const add=(name:string,value:number|null,note:string)=>{if(pos(value))methods.push({name,value,note});};
+ if(valid&&s.scenario)add('Existing conservative scenario',s.scenario.base,s.scenario.method);
+ if(valid&&pos(s.eps)&&pos(peerPe))add('Provider peer P/E cross-check',s.eps*peerPe,'Trailing normalized EPS × median reported peer P/E; market-relative, not intrinsic value.');
+ if(valid&&['bank','financial'].includes(s.classification)&&pos(s.book)&&pos(peerPb))add('Provider peer tangible-book cross-check',s.book*peerPb,'Subject tangible book × provider peer P/B (book definitions may differ).');
+ const historicalGrowth=annual.length===3&&consecutive(annual,12)&&annual.every(p=>pos(p.revenue))?((annual[0].revenue!/annual[2].revenue!)**.5-1)*100:null;
+ const shareSafe=!!q&&identity(q)&&annual.length===3&&consecutive(annual,12)&&annual.every(p=>identity(p)&&Math.abs(p.shares!/q.shares!-1)<=.10)&&finite(s.shareGrowth)&&Math.abs(s.shareGrowth)<=10;
+ const fcf=annual.map(p=>p.cashMonths===12&&finite(p.cashFlow)&&finite(p.capex)&&p.capex<=0&&pos(p.shares)?(p.cashFlow+p.capex)/p.shares:null);
+ const anchor=shareSafe&&fcf.every(pos)&&pos(s.ttmFreePerShare)?median([...fcf as number[],s.ttmFreePerShare]):null;
+ let normalized:Scenario|null=null;
+ if(valid&&s.classification==='operating'&&pos(anchor)&&finite(historicalGrowth)&&pos(price)&&(!finite(s.debtChange)||s.debtChange<=50)){
+  const g=clamp(historicalGrowth/100,0,.12),lo=dcfValue(anchor,Math.max(-.03,g-.03),.15,.02),base=dcfValue(anchor,g,.13,.035),hi=dcfValue(anchor,Math.min(.18,g+.03),.11,.04);
+  if(pos(lo)&&pos(base)&&pos(hi)){normalized={method:'Normalized operating cash-flow scenario (before net borrowing)',conservative:lo,base,optimistic:hi,marginOfSafety:(1-price/base)*100,entry:base*.75,metric:{value:anchor,periodEnd:q.end,sourceUrl:data.source},assumptions:`Median of three annual and trailing CFO less capex/share; no net borrowing counted as sustainable cash flow. Revenue CAGR ${historicalGrowth.toFixed(2)}% informs bounded growth (${(g*100).toFixed(2)}% base, ±3pp); 15/13/11% discount, 2/3.5/4% terminal growth. Cash-flow/interest classification and maintenance capex unverified; not calibrated.`};add('Normalized cash-flow DCF',base,normalized.assumptions);}
+ }
+ let nbfc:Scenario|null=null;
+ if(valid&&s.classification==='financial'&&/finance|financial|lending|nbfc/i.test(data.industry)&&!/insurance|investment services/i.test(data.industry)&&identity(q)&&pos(q.equity)&&pos(q.shares)&&pos(s.book)&&pos(s.roe)&&s.roe<=35&&pos(price)){
+  const commonBook=q.equity/q.shares;const bookRatio=s.book/commonBook;
+  if(bookRatio>=.5&&bookRatio<=1.05){const roe=s.roe/100;const vs=[Math.max(0,s.book*(Math.max(.04,roe-.04)-.03)/(.18-.03)),s.book*(roe-.04)/(.15-.04),s.book*(Math.min(.4,roe+.03)-.05)/(.13-.05)];if(pos(vs[1])&&vs.every(finite)){nbfc={method:'Non-bank lender tangible-book residual-income sensitivity',conservative:vs[0],base:vs[1],optimistic:vs[2],entry:vs[1]*.65,marginOfSafety:(1-price/vs[1])*100,metric:{value:s.book,periodEnd:q.end,sourceUrl:data.source},assumptions:'Illustrative ROE downside −4pp / base / upside +3pp; cost of equity 18/15/13%, growth 3/4/5%. 35% entry discount. Tangible book reconciled within broad range of reported equity/share; asset quality, ALM, regulatory capital and credit costs not verified. Research only; allocation blocked.'};add('NBFC residual-income sensitivity',vs[1],nbfc.assumptions);}}else warnings.push('NBFC tangible book/share does not reconcile plausibly with equity/share; check units, corporate actions and consolidation.');
+ }
+ if(valid&&s.classification==='financial'&&!nbfc)warnings.push('NBFC valuation requires reconciled equity/share, positive sustainable ROE, and appropriate lender classification.');
+ // A growth-business sensitivity is deliberately not a price target: no forecast margins or terminal multiple are verified.
+ let growthHurdle:null|{revenuePerShare:number;assumedRevenueGrowth:number;terminalPe:number;discount:number;requiredNetMargin:number;note:string}=null;
+ if(valid&&s.classification==='operating'&&finite(s.quarterRevenueGrowth)&&s.quarterRevenueGrowth>=20&&pos(price)&&qs.length===4&&consecutive(qs,3)&&identity(q)&&qs.every(p=>pos(p.revenue)&&identity(p)&&Math.abs(p.shares!/q.shares!-1)<=.10)){
+  const rev=qs.reduce((a,p)=>a+p.revenue!,0)/q.shares!;const g=.20,k=.15,m=20;const required=price*(1+k)**5/m/(rev*(1+g)**5)*100;if(pos(rev)&&finite(required))growthHurdle={revenuePerShare:rev,assumedRevenueGrowth:20,terminalPe:m,discount:15,requiredNetMargin:required,note:'Illustrative year-five net margin needed to justify price assuming 20% annual sales/share growth, 20x terminal earnings, 15% required return, and no interim distributions. Not intrinsic value; dilution and cash needs not forecast.'};
+ }
+ const reverseAnchor=valid&&s.classification==='operating'?(pos(anchor)?anchor:pos(s.ttmFreePerShare)?s.ttmFreePerShare:null):null;
+ const reverse=pos(price)&&pos(reverseAnchor)?{anchor:reverseAnchor,growth:impliedGrowth(reverseAnchor,price),discount:13,terminalGrowth:3.5,note:'Five-year cash-flow growth implied by price at 13% discount and 3.5% terminal growth. Null means outside −50% to +100% search range. No forecast.'}:null;
+ if(!valid)warnings.push('Stale or conflicting evidence: additional valuation methods withheld.');
+ if(valid&&s.classification==='operating'&&!normalized)warnings.push('Normalized DCF needs three comparable positive annual free cash-flow records, share identity, trailing free cash flow and historical revenue growth.');
+ return {peer,methods,normalized,nbfc,reverse,growthHurdle,historicalGrowth,warnings};
+}

@@ -1,13 +1,15 @@
+import { lockedOpeningMatches, type HookPlan } from './media-hook-planner';
 /** Independent, zero-token editorial preflight for Media Studio V7.
  * This evaluates delivered copy, not fields the writing model claims to have filled.
  * It is a conservative screening heuristic, NOT a promise of audience retention.
  */
+import { reviewMatches, validateReview, reviewDigest, conceptConflicts, actualBrandHistory, streamHistory, BRAND_VERSION, type BrandHistory } from './media-brand-intelligence';
 import { StudioPost, studioFingerprint, studioSimilar } from './media-studio-policy';
 
 export type StudioQualityDimension = 'hook'|'story'|'originality'|'authenticity'|'entertainment'|'platform';
 export type StudioEditorialResult = {
-  score:number;pass:boolean;dimensions:Record<StudioQualityDimension,number>;
-  issues:string[];version:'studio-editorial-v3';
+  score:number;pass:boolean;dimensions:Record<string,number>;
+  issues:string[];version:string;
 };
 export const STUDIO_QUALITY_TARGET=9;
 const round=(v:number)=>Math.round(Math.max(0,Math.min(10,v))*10)/10;
@@ -25,9 +27,10 @@ function related(a:string,b:string){
   if(na===nb || na.includes(nb) && nb.length>=35 || nb.includes(na) && na.length>=35)return true;
   return studioSimilar(na,nb)>=0.81;
 }
-export function reviewStudioPost(post:Pick<StudioPost,'title'|'hook'|'script'|'copy'|'format'|'platform'|'evidenceId'|'shotList'|'slides'|'caption'|'seriesKey'|'countryEpisode'>,
+export function technicalStudioReview(post:Pick<StudioPost,'title'|'hook'|'script'|'copy'|'format'|'platform'|'evidenceId'|'shotList'|'slides'|'caption'|'seriesKey'|'countryEpisode'> & Partial<Pick<StudioPost,'shotLocation'>>,
   history:ReadonlyArray<{title?:string;hook?:string;copy?:string;fingerprint?:string;seriesKey?:string}>=[],
 ):StudioEditorialResult {
+  const countryDiscovery=!!post.countryEpisode||/^(world-a-to-z|world-a-z)$/.test(post.seriesKey||'');
   const video=['reel','short','long_video'].includes(post.format);
   const body=String(video?post.script:['carousel','story'].includes(post.format)?post.slides.map(s=>[s.headline,s.copy].filter(Boolean).join('. ')).join('\n'):post.format==='text'?post.copy:post.caption||'');
   const hook=String(post.hook||'').trim();
@@ -52,8 +55,8 @@ export function reviewStudioPost(post:Pick<StudioPost,'title'|'hook'|'script'|'c
   const sentences=body.split(/(?<=[.!?])\s+|\n+/).filter(x=>x.trim().length>10);
   if(sentences.length >= (video?5:post.format==='carousel'?5:story?1:2))s+=0.6;
   if(hasDetail(body))s+=0.9;else {s-=1.7;issues.push('Story lacks a concrete scene, object, or situation');}
-  if(action.test(body))s+=0.8;else {s-=0.9;issues.push('Story needs a visible action or decision');}
-  if(contrast.test(body))s+=0.8;else {s-=1;issues.push('No meaningful tension, contrast, or turn');}
+  if(action.test(body)||countryDiscovery)s+=0.8;else {s-=0.9;issues.push('Story needs a visible action or decision');}
+  if(contrast.test(body)||countryDiscovery&&/[?]|\b(?:because|known for|means|called|fact)\b/i.test(body))s+=0.8;else {s-=1;issues.push('No meaningful tension, contrast, or turn');}
   if(sentences.length>=(story?2:4) && !related(sentences[0],sentences[sentences.length-1]))s+=0.5;
   if(story && post.slides.length>=1 && post.slides.every(frame=>frame.copy.trim()&&frame.visual.trim()&&words(frame.copy).length<=35))s+=0.5;
   if(generic.test(body)){s-=2.4;issues.push('Generic filler or an instruction appears in the final copy');}
@@ -111,10 +114,33 @@ export function reviewStudioPost(post:Pick<StudioPost,'title'|'hook'|'script'|'c
   const score=round(h*.20+s*.25+o*.20+a*.15+e*.10+p*.10);
   const wrongCountry=!!post.countryEpisode && !normalize(`${post.title} ${hook} ${body}`).includes(normalize(post.countryEpisode.country));
   if(wrongCountry)issues.push('Assigned country is missing from the writing');
-  const hardBlock=wrongCountry || duplicates.length>0 || generic.test(body) || (spokenOrText && !hookIsFirst) ||
+  const world=!!post.countryEpisode||/^(world-a-to-z|world-a-z)$/.test(post.seriesKey||'');
+  const travelClaim=world&&/\b(?:i|we) (?:landed in|arrived in|flew to|travelled to|traveled to|visited|walked through|checked into|am here in|are here in)\b/i.test(`${headline} ${body} ${post.caption}`);
+  const locations=[post.shotLocation??'',...(post.shotList??[]).map(x=>`${x.shot} ${x.direction}`),...(post.slides??[]).map(x=>x.visual)].join(' ');
+  const travelProduction=world&&/\b(?:film|shoot|capture|record)\b[^.!?]{0,60}\b(?:airport departure|hotel room abroad|foreign streets|on location abroad|at the destination)\b/i.test(locations);
+  const destinationLocation=world&&!!post.countryEpisode&&!!post.shotLocation&&normalize(post.shotLocation).includes(normalize(post.countryEpisode.country))&&!/\b(?:mumbai|desk|home|office|map|archive|illustration|studio|screen)\b/i.test(post.shotLocation);
+  if(travelClaim||travelProduction||destinationLocation)issues.push('World A to Z is filmed from Mumbai; remove implied foreign travel or destination filming.');
+  const forcedLesson=world&&/\b(?:life (?:is|was) (?:like|a journey)|(?:this|it) (?:taught|teaches|reminded|reminds) me (?:that|about)|(?:lesson|metaphor) (?:for|about) (?:life|success|resilience|leadership)|we all need to remember)\b/i.test(sentences.slice(-2).join(' '));
+  if(forcedLesson)issues.push('Country discovery ends in a forced personal lesson; replace it with a factual reveal, joke or audience question.');
+  const hardBlock=forcedLesson||travelClaim||travelProduction||destinationLocation||wrongCountry || duplicates.length>0 || generic.test(body) || (spokenOrText && !hookIsFirst) ||
     (video && productionSpeech.test(body)) || xOverLimit || invalidStory || (!post.evidenceId && a<4);
   const pass=!hardBlock && score>=STUDIO_QUALITY_TARGET && dimensions.hook>=8 && dimensions.story>=8 &&
     dimensions.originality>=8 && dimensions.authenticity>=7.5;
   if(score<STUDIO_QUALITY_TARGET)issues.push(`Independent editorial preflight ${score}/10, target ${STUDIO_QUALITY_TARGET}/10`);
   return {score,pass,dimensions,issues:[...new Set(issues)],version:'studio-editorial-v3'};
+}
+
+/** Deterministic validation is not a creative score. Legacy or edited content needs a new independent review. */
+export function reviewStudioPost(post:StudioPost,history:readonly BrandHistory[]=[]):StudioEditorialResult {
+  history=streamHistory(post,history);
+  const technical=technicalStudioReview(post,actualBrandHistory(history));
+  const r=post.brandReview&&post.brandReview.digest===reviewDigest(post)?validateReview(post.brandReview,post.brandReview.digest):undefined;
+  const structural=technical.issues.filter(x=>/near-duplicate|template|filler|filming instructions|280-character|must begin|assigned country|filmed from Mumbai|forced personal lesson|unverified first-person anecdote|incomplete|story needs 1|too short to develop|length needs editing|carousel repeats|carousel needs/i.test(x));
+  const conflicts=post.concept?conceptConflicts(post.concept,post.concept.hookPlanId?.startsWith('episode:direct:')&&!post.countryEpisode?history.map(h=>({...h,attemptOnly:true})):history):[];
+  if(/[—]/.test(`${post.title} ${post.hook} ${post.script} ${post.copy} ${post.caption} ${post.slides.map(s=>s.copy).join(' ')}`))structural.push('Remove em dashes from audience copy');
+  if(post.concept&&post.concept.evidenceId!==post.evidenceId)structural.push('Selected source changed');
+  if(post.concept?.hookPlanId&&!lockedOpeningMatches(post,post.concept as HookPlan))structural.push('Reserved hook must be the actual first line or visual headline');
+  if(post.countryEpisode&&post.concept?.hookPlanId&&!post.concept.researchSources?.length)structural.push('Documentary research sources required before this country episode can be approved');
+  const issues=[...new Set([...(r?[...r.issues,...r.hardBlocks]:['Independent creative review required; previous heuristic ratings are not creative scores']),...structural,...conflicts])];
+  return {version:BRAND_VERSION,score:r?.score??0,dimensions:r?.dimensions??{},pass:!!r&&reviewMatches(post)&&structural.length===0&&conflicts.length===0,issues};
 }

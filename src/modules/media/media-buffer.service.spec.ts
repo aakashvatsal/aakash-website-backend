@@ -153,4 +153,63 @@ describe('MediaBufferService', () => {
       ),
     ).rejects.toBeInstanceOf(BadRequestException);
   });
+  it('scopes personal history to one explicitly selected channel and preserves format and cursor', async ()=>{
+    const service=createService({apiKey:'test'});
+    const mock=jest.spyOn(global,'fetch').mockResolvedValue({ok:true,json:async()=>({data:{posts:{
+      edges:[{node:{id:'p',channelId:'mine',status:'sent',sentAt:'2026-12-09T10:00:00Z',metadata:{type:'story'},metrics:[{type:'reach',value:100}],metricsUpdatedAt:'2026-12-10T10:00:00Z'}}],
+      pageInfo:{hasNextPage:true,endCursor:'next'}}}})} as Response);
+    const result=await service.personalHistoryPage('org','mine','previous');
+    const query=JSON.parse(String(mock.mock.calls[0][1]?.body)).query;
+    expect(query).toContain('channelIds:["mine"]');
+    expect(query).toContain('after:"previous"');
+    expect(query).toContain('metadata { ... on CommonPostMetadata { type } }');
+    expect(query).toContain('metrics { type name value unit }');
+    expect(result.posts[0].metrics).toEqual([{type:'reach',value:100}]);
+    expect(result.warning).toBeUndefined();
+    expect(result.posts[0].metadata?.type).toBe('story');
+    expect(result.next).toBe('next');
+  });
+  it('imports metadata when experimental metrics are unavailable', async ()=>{
+    const service=createService({apiKey:'test'});
+    const mock=jest.spyOn(global,'fetch')
+      .mockResolvedValueOnce({ok:true,json:async()=>({errors:[{message:'Metrics permission denied'}]})} as Response)
+      .mockResolvedValueOnce({ok:true,json:async()=>({data:{posts:{edges:[{node:{id:'p',channelId:'mine',status:'sent',metadata:{type:'reel'}}}],pageInfo:{hasNextPage:false}}}})} as Response);
+    const result=await service.personalHistoryPage('org','mine');
+    expect(mock).toHaveBeenCalledTimes(2);
+    expect(result.warning).toContain('Metrics permission denied');
+    const fallback=JSON.parse(String(mock.mock.calls[1][1]?.body)).query;
+    expect(fallback).toContain('metadata { ... on CommonPostMetadata { type } }');
+    expect(fallback).not.toContain('metrics {');
+    expect(result.posts[0].metadata?.type).toBe('reel');
+    expect(result.next).toBeNull();
+  });
+  it('preserves real metrics when the provider rejects the metadata selection', async ()=>{
+    const service=createService({apiKey:'test'});
+    const mock=jest.spyOn(global,'fetch')
+      .mockResolvedValueOnce({ok:true,json:async()=>({errors:[{message:'Cannot query field type on type PostMetadata'}]})} as Response)
+      .mockResolvedValueOnce({ok:true,json:async()=>({data:{posts:{edges:[{node:{id:'p',channelId:'mine',status:'sent',metrics:[{type:'impressions',value:123}],metricsUpdatedAt:'2026-12-10T10:00:00Z'}}],pageInfo:{hasNextPage:false}}}})} as Response);
+    const result=await service.personalHistoryPage('org','mine');
+    const fallback=JSON.parse(String(mock.mock.calls[1][1]?.body)).query;
+    expect(fallback).not.toContain('metadata');
+    expect(fallback).toContain('metrics { type name value unit }');
+    expect(result.warning).toBeUndefined();
+    expect(result.posts[0].metrics).toEqual([{type:'impressions',value:123}]);
+  });
+  it('reports the actual metrics error if metadata and metrics are both rejected', async ()=>{
+    const service=createService({apiKey:'test'});
+    const mock=jest.spyOn(global,'fetch')
+      .mockResolvedValueOnce({ok:true,json:async()=>({errors:[{message:'Cannot query field type on type PostMetadata'}]})} as Response)
+      .mockResolvedValueOnce({ok:true,json:async()=>({errors:[{message:'Metrics permission denied'}]})} as Response)
+      .mockResolvedValueOnce({ok:true,json:async()=>({data:{posts:{edges:[{node:{id:'p',channelId:'mine',status:'sent'}}],pageInfo:{hasNextPage:false}}}})} as Response);
+    const result=await service.personalHistoryPage('org','mine');
+    expect(mock).toHaveBeenCalledTimes(3);
+    expect(result.warning).toContain('Metrics permission denied');
+    expect(result.posts[0].id).toBe('p');
+  });
+  it('rejects a pagination cursor that does not advance', async ()=>{
+    const service=createService({apiKey:'test'});
+    jest.spyOn(global,'fetch').mockResolvedValue({ok:true,json:async()=>({data:{posts:{edges:[],pageInfo:{hasNextPage:true,endCursor:'same'}}}})} as Response);
+    await expect(service.personalHistoryPage('org','mine','same')).rejects.toThrow('Invalid Buffer history cursor');
+  });
+
 });

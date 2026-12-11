@@ -1,3 +1,19 @@
+import { MediaPersonalBufferService } from './media-personal-buffer.service';
+import { CorporateStrategyService } from './corporate/corporate-strategy.service';
+import { CorporateStrategyController } from './corporate/corporate-strategy.controller';
+import { CorporateCommandService } from './corporate/corporate-command.service';
+import { CorporateCommandController } from './corporate/corporate-command.controller';
+import { CorporateAttributionService } from './corporate/corporate-attribution.service';
+import { CorporateAttributionController, CorporateAttributionIntakeController } from './corporate/corporate-attribution.controller';
+import { CorporateEmailService } from './corporate/corporate-email.service';
+import { CorporateEmailController } from './corporate/corporate-email.controller';
+import { CorporateSocialService } from './corporate/corporate-social.service';
+import { CorporateSocialController } from './corporate/corporate-social.controller';
+import { CorporateOperationsController, CorporateContentController } from './corporate/corporate-operations.controller';
+import { CorporateOperationsService } from './corporate/corporate-operations.service';
+import { CorporateOperationsScheduler } from './corporate/corporate-operations.scheduler';
+import { CorporateBrandService } from './corporate/corporate-brand.service';
+import { CorporateBrandController } from './corporate/corporate-brand.controller';
 import { Module } from '@nestjs/common';
 import { MediaSeriesController } from './media-series.controller';
 import { MediaSeriesService } from './media-series.service';
@@ -235,6 +251,15 @@ import {
   controllers: [
     MediaSeriesController,
     MediaStudioController,
+    CorporateBrandController,
+    CorporateOperationsController,
+    CorporateCommandController,
+    CorporateStrategyController,
+    CorporateSocialController,
+    CorporateEmailController,
+    CorporateAttributionController,
+    CorporateAttributionIntakeController,
+    CorporateContentController,
     MediaCoreController,
     MediaEngagementController,
     MediaEngagementWebhookController,
@@ -242,9 +267,18 @@ import {
   ],
   providers: [
     HsakaaOwnerSessionGuard,
+    CorporateBrandService,
+    CorporateOperationsService,
+    CorporateCommandService,
+    CorporateStrategyService,
+    CorporateSocialService,
+    CorporateEmailService,
+    CorporateAttributionService,
+    CorporateOperationsScheduler,
     MediaSeriesService,
     MediaSeriesScheduler,
     MediaStudioService,
+    MediaPersonalBufferService,
     MediaStudioReleaseService,
     MediaStudioScheduler,
     MediaCoreService,

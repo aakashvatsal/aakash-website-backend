@@ -1,3 +1,5 @@
+import { reviewDigest } from './media-brand-intelligence';
+import { studioPostForFormat } from './media-studio-policy';
 import { MediaStudioReleaseService } from './media-studio-release.service';
 import { MediaDeliveryStatus } from './schemas/media-publication.schema';
 import { MetricSnapshotPeriod } from './schemas/media-metric-snapshot.schema';
@@ -26,7 +28,7 @@ describe('Media Studio production handoff and measured analytics',()=>{
   const metrics:any={find:jest.fn()};
   let service:MediaStudioReleaseService;
   beforeEach(()=>{
-    Object.assign(post,initialPost);
+    delete post.countryEpisode;Object.assign(post,initialPost);post.ownerApprovedDigest=reviewDigest(studioPostForFormat(post));
     docs.clear();pubs.clear();jest.clearAllMocks();
     service=new MediaStudioReleaseService(query,content,publications,metrics);
   });
@@ -44,6 +46,7 @@ describe('Media Studio production handoff and measured analytics',()=>{
   it('uses publish copy, not stale video scripts, for legacy text handoffs',async()=>{
     post.platform='x';post.format='text';post.copy='This morning I changed how I check my numbers.';
     post.script='Legacy video voiceover that must never be posted.';
+    post.ownerApprovedDigest=reviewDigest(studioPostForFormat(post));
     const result=await service.handoff(date,id);
     expect(result.publicationId).toBe('pub-1');
     const saved=[...pubs.values()][0];
@@ -51,6 +54,11 @@ describe('Media Studio production handoff and measured analytics',()=>{
     expect(saved.description).toBe(post.copy);
     expect(saved.script).toBeUndefined();
     expect([...docs.values()][0].canonicalBody).toBe(post.copy);
+  });
+  it('refuses a ready record without current owner confirmation',async()=>{
+    delete post.ownerApprovedDigest;
+    await expect(service.handoff(date,id)).rejects.toThrow('Complete and pass editorial review');
+    expect(content.findOneAndUpdate).not.toHaveBeenCalled();
   });
   it('refuses incomplete writing',async()=>{
     post.status='needs_review';
@@ -62,6 +70,15 @@ describe('Media Studio production handoff and measured analytics',()=>{
     post.fingerprint='edited-new-writing';
     await expect(service.handoff(date,id)).rejects.toThrow('Writing changed after production handoff');
     expect([...pubs.values()][0].script).toContain('surprising decision');
+  });
+  it('permits a different country part while another part is in production, but not a duplicate',async()=>{
+    Object.assign(post,{seriesKey:'world-a-to-z',seriesName:'World A to Z',countryEpisode:{number:1,country:'Afghanistan',part:2}});
+    post.ownerApprovedDigest=reviewDigest(studioPostForFormat(post));
+    const first={metadata:{countryEpisode:{number:1,country:'Afghanistan',part:1},studioKey:'other-slot'},deliveryStatus:MediaDeliveryStatus.NOT_SCHEDULED};
+    publications.find.mockReturnValue({select:()=>({lean:async()=>[first]})});
+    await expect(service.handoff(date,id)).resolves.toMatchObject({countryEpisode:{part:2}});
+    first.metadata.countryEpisode.part=2;
+    await expect(service.handoff(date,id)).rejects.toThrow('already has a production draft');
   });
   it('does not confuse absent 48/96 snapshots with zero performance',async()=>{
     publications.find.mockReturnValue({select:()=>({lean:async()=>[{

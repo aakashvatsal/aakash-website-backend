@@ -52,3 +52,11 @@ describe('native channel contract',()=>{
     for(const name of ['script','caption','slides','pinnedComment','hashtags'])expect(required).not.toContain(name);
   });
 });
+
+it('reports the actual missing long-video deliverables instead of a generic failure',()=>{
+  const service=Object.create(MediaStudioService.prototype) as any;
+  const hook='What happens when a practice session gets shorter?';
+  const slot={id:'video',date:'2026-12-11',platform:'youtube',format:'long_video',seriesKey:'learning-at-30',seriesName:'Learning at 30'};
+  const plan={title:'A small experiment',hook,alternateHook:'Can shorter practice make a difference?',evidenceId:'',sourceMode:'proposal'};
+  expect(()=>service.composeLockedDraft(slot,{slotId:'video',script:'A short outline.',shotList:[]},plan)).toThrow(/spoken script .*650 minimum words.*missing filming location.*missing final caption.*missing thumbnail direction.*timed shots 0\/3 minimum/);
+});

@@ -1,5 +1,6 @@
 import { MediaStudioService } from './media-studio.service';
-import { StudioPost } from './media-studio-policy';
+import { WEIGHTS, reviewDigest, validateReview } from './media-brand-intelligence';
+import { StudioPost, studioPostForFormat } from './media-studio-policy';
 
 const date='2026-11-02';
 const hook='The coach had thirty names open, but the attendance button froze.';
@@ -18,6 +19,7 @@ const draft=(slotId:string)=>({slotId,title:'Why a coach could not mark attendan
   slides:[],cover:'The button froze',caption:'The real test was a coach using it at training.',hashtags:[],pinnedComment:'What would you test?',
   evidenceId:'approved1',storyArc:'A real attempt, user friction and a revised test'});
 
+const review={dimensions:Object.fromEntries(Object.keys(WEIGHTS).map(k=>[k,9.2])),issues:[],hardBlocks:[],explanation:'Independent review'};
 describe('Media Studio single-asset editorial improvement',()=>{
   function setup(answer:unknown){
     const record:any={date,posts:[{...original}],markModified:jest.fn(),save:jest.fn().mockResolvedValue(true)};
@@ -25,7 +27,7 @@ describe('Media Studio single-asset editorial improvement',()=>{
     // The final write fetch must be the document with an editable post collection.
     days.findOne=jest.fn().mockImplementationOnce(()=>({lean:async()=>record})).mockImplementation(()=>record);
     const ai=jest.fn().mockResolvedValue({data:answer,usage:{inputTokens:100,outputTokens:500,reasoningTokens:5}});
-    const service=new MediaStudioService(days,{} as any,{} as any,{} as any,{} as any,
+    const service=new MediaStudioService(days,{find:()=>({select:()=>({lean:async()=>[]})})} as any,{} as any,{} as any,{} as any,
       {generateStructuredResponse:ai} as any,
       {activePortfolio:async()=>[{key:'founder',channels:['instagram']}]} as any,{} as any);
     jest.spyOn(service as any,'context').mockResolvedValue({evidence:[{id:'approved1',title:'Observed attendance'}],hobbies:[],companies:[],voice:''});
@@ -33,25 +35,14 @@ describe('Media Studio single-asset editorial improvement',()=>{
     jest.spyOn(service as any,'ensureDate').mockImplementation(()=>{});
     return {record,ai,service};
   }
-  it('saves an improvement without overwriting unrelated posts',async()=>{
-    const {record,service}=setup({posts:[draft(original.id)]});
-    const result=await service.improvePost(date,original.id);
-    expect(result.improved).toBe(true);
-    expect(record.posts[0].script).toContain('perfect Wi-Fi');
-    expect(record.save).toHaveBeenCalledTimes(1);
-    expect(record.posts[0].editorial).toBeDefined();
+  it('re-reviews legacy ready content without rewriting it',async()=>{
+    const {record,service}=setup(review);record.posts[0]={...original,...draft(original.id),status:'ready'};
+    const result=await service.improvePost(date,original.id);expect(result.improved).toBe(true);expect(record.posts[0].script).toContain('perfect Wi-Fi');expect(record.posts[0].status).toBe('needs_review');expect(record.save).toHaveBeenCalledTimes(1);
   });
-  it('preserves the original if model did not finish the requested post',async()=>{
-    const {record,service}=setup({posts:[]});
-    const result=await service.improvePost(date,original.id);
-    expect(result.improved).toBe(false);
-    expect(record.posts[0].fingerprint).toBe('old-fingerprint');
-    expect(record.save).not.toHaveBeenCalled();
+  it('preserves the original if the independent reviewer is unavailable or malformed',async()=>{
+    const {record,service}=setup({posts:[]});await expect(service.improvePost(date,original.id)).rejects.toThrow('invalid assessment');expect(record.posts[0].fingerprint).toBe('old-fingerprint');expect(record.save).not.toHaveBeenCalled();
   });
-  it('skips the model entirely when the original already passed',async()=>{
-    const {record,ai,service}=setup({posts:[]});
-    record.posts[0]={...original,...draft(original.id),status:'ready'};
-    await service.improvePost(date,original.id);
-    expect(ai).not.toHaveBeenCalled();
+  it('skips the model if the unchanged asset already passed independent review',async()=>{
+    const {record,ai,service}=setup(review);record.posts[0]=studioPostForFormat({...original,...draft(original.id),status:'needs_review'});record.posts[0].brandReview=validateReview(review,reviewDigest(record.posts[0]));await service.improvePost(date,original.id);expect(ai).not.toHaveBeenCalled();
   });
 });

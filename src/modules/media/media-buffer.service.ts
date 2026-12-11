@@ -528,6 +528,48 @@ export class MediaBufferService {
     };
   }
 
+
+  /** Read-only, explicitly scoped history for Personal Studio. Metadata remains usable if experimental metrics fail. */
+  async personalHistoryPage(organizationId:string,channelId:string,cursor?:string){
+    this.requireConfigured();
+    type Node=BufferPostMetricsRecord & {status?:string;metadata?:{type?:string}};
+    type Page={posts?:{edges?:Array<{node?:Node}>;pageInfo?:{hasNextPage:boolean;endCursor?:string|null}}};
+    const args=`first:20${cursor?`,after:${JSON.stringify(cursor)}`:''},input:{organizationId:${JSON.stringify(organizationId)},filter:{status:[sent],channelIds:${JSON.stringify([channelId])}}}`;
+    const fields='id channelId status text sentAt externalLink';
+    const query=(extra:string)=>`query PersonalHistory{posts(${args}){edges{node{${fields} ${extra}}} pageInfo{hasNextPage endCursor}}}`;
+    // PostMetadata is a GraphQL union; common fields must be selected through
+    // the CommonPostMetadata interface, not directly on the union.
+    const metadataFields='metadata { ... on CommonPostMetadata { type } }';
+    const metricFields='metrics { type name value unit } metricsUpdatedAt';
+    let data:Page,warning:string|undefined;
+    try {
+      data=await this.graphql<Page>(query(`${metadataFields} ${metricFields}`),{},true);
+    } catch (error) {
+      // Keep metrics available even if a metadata selection becomes incompatible.
+      // For a metrics-specific failure, retain the working metadata-only history.
+      let metricsError=error;
+      const metadataRejected=/PostMetadata|CommonPostMetadata|fragment.*metadata/i.test(this.errorMessage(error));
+      if(metadataRejected){
+        try {
+          data=await this.graphql<Page>(query(metricFields),{},true);
+        } catch (fallbackError) {
+          metricsError=fallbackError;
+          warning=this.errorMessage(metricsError);
+          data=await this.graphql<Page>(query(''),{},true);
+        }
+      }else{
+        warning=this.errorMessage(metricsError);
+        try {data=await this.graphql<Page>(query(metadataFields),{},true);}
+        catch {data=await this.graphql<Page>(query(''),{},true);}
+      }
+    }
+    const page=data.posts;
+    if(!Array.isArray(page?.edges)||page.edges.length>20||typeof page.pageInfo?.hasNextPage!=='boolean')throw new ServiceUnavailableException('Invalid Buffer history response.');
+    const next=page.pageInfo.hasNextPage?page.pageInfo.endCursor:null;
+    if(page.pageInfo.hasNextPage&&(!next||next===cursor||next.length>4000))throw new ServiceUnavailableException('Invalid Buffer history cursor.');
+    return {posts:page.edges.flatMap(e=>e.node?[e.node]:[]),next:next??null,warning};
+  }
+
   private async createPost(
     publication: MediaPublicationDocument,
     account: MediaAccountDocument,
@@ -611,6 +653,7 @@ export class MediaBufferService {
   private async graphql<T>(
     query: string,
     variables: Record<string, unknown> = {},
+    bounded = false,
   ): Promise<T> {
     const apiKey = this.requireConfigured();
     const response = await fetch(BUFFER_ENDPOINT, {
@@ -620,6 +663,7 @@ export class MediaBufferService {
         'Content-Type': 'application/json',
       },
       body: JSON.stringify({ query, variables }),
+      ...(bounded ? {signal:AbortSignal.timeout(15000)} : {}),
     });
     if (!response.ok) {
       throw new ServiceUnavailableException(

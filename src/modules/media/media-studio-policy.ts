@@ -1,9 +1,10 @@
+import type { BrandConcept, BrandReview } from './media-brand-intelligence';
 export type StudioPlatform = 'instagram' | 'youtube' | 'linkedin' | 'x' | 'whatsapp';
 export type StudioFormat = 'reel' | 'short' | 'long_video' | 'carousel' | 'image' | 'text' | 'story';
 export type StudioSlot = {
   id: string; date: string; platform: StudioPlatform; format: StudioFormat;
   seriesKey: string; seriesName: string;
-  countryEpisode?: { number: number; country: string };
+  countryEpisode?: { number: number; country: string; part?: number };
 };
 export type StudioPost = StudioSlot & {
   title: string; hook: string; hookAlternatives: string[];
@@ -14,6 +15,7 @@ export type StudioPost = StudioSlot & {
   pinnedComment: string; evidenceId: string; storyArc?:string;
   status: 'ready' | 'needs_review' | 'needs_input' | 'writing_failed';
   reason: string; fingerprint: string; source: string;
+  concept?:BrandConcept; brandReview?:BrandReview; ownerApprovedDigest?:string;
   editorial?: {score:number;pass:boolean;dimensions:Record<string,number>;issues:string[];version:string};
   trend?: {status:'evergreen'|'verified_signal';title?:string;source?:string;url?:string;publishedAt?:string};
 };

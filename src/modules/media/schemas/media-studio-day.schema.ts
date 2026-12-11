@@ -6,6 +6,10 @@ export class MediaStudioDay {
   date: string;
   @Prop({ type: [Object], default: [] })
   posts: Array<Record<string, unknown>>;
+  @Prop({ type: [Object], default: [] })
+  creativeMemory?: Array<Record<string, unknown>>;
+  @Prop({ type: [Object], default: [] })
+  supersededDrafts?: Array<Record<string, unknown>>;
   @Prop({ type: String, default: 'pending' })
   status: 'pending' | 'generating' | 'complete' | 'needs_attention';
   @Prop({ type: String, default: '' })

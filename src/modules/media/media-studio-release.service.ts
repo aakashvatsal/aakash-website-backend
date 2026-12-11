@@ -6,9 +6,10 @@ import { MediaContentItem, MediaContentItemStatus, MediaContentOrigin } from './
 import { MediaPublication, MediaDeliveryStatus, MediaProductionStatus } from './schemas/media-publication.schema';
 import { MediaMetricSnapshot, MetricSnapshotPeriod } from './schemas/media-metric-snapshot.schema';
 import { MediaPlatform, MediaPostType, MediaPostStatus } from './schemas/media-post.schema';
-import { StudioPost, studioAddDays, studioLocalDate, isStudioVideo, studioPostForFormat, studioBody } from './media-studio-policy';
-import { isWorldSeries, nextWorldEpisode } from './media-world-series';
+import { StudioPost, StudioSlot, studioAddDays, studioLocalDate, isStudioVideo, studioPostForFormat, studioBody } from './media-studio-policy';
+import { isWorldSeries, worldProgress, validWorldEpisode, worldPart, sameWorldPart } from './media-world-series';
 import { reviewStudioPost } from './media-studio-editorial';
+import { reviewDigest } from './media-brand-intelligence';
 
 /**
  * Explicit, idempotent boundary from Studio writing to existing production.
@@ -34,7 +35,7 @@ export class MediaStudioReleaseService {
     const post=stored?studioPostForFormat(stored):undefined;
     if(!post) throw new NotFoundException('Studio writing package not found');
     const review=reviewStudioPost(post);
-    if(post.status!=='ready' || !review.pass || !post.title || !post.hook)
+    if(post.status!=='ready' || post.ownerApprovedDigest!==reviewDigest(post) || !review.pass || !post.title || !post.hook)
       throw new BadRequestException('Complete and pass editorial review before creating a production draft.');
     const studioKey=MediaStudioReleaseService.key(date,id);
     // Upserts plus unique indexes make retries safe, including interrupted handoffs.
@@ -42,10 +43,14 @@ export class MediaStudioReleaseService {
     // explicitly reviewed instead of silently overwriting filming/publishing work.
     if(isWorldSeries(post)){
       const existing=await this.publications.find({'metadata.countryEpisode.number':{$exists:true},deliveryStatus:{$ne:MediaDeliveryStatus.CANCELLED},isActive:{$ne:false}}).select('metadata deliveryStatus publishedAt manualPublishCompletedAt').lean();
-      const next=nextWorldEpisode(existing.filter(p=>p.deliveryStatus===MediaDeliveryStatus.PUBLISHED),studioLocalDate());
-      if(existing.some(p=>p.deliveryStatus!==MediaDeliveryStatus.PUBLISHED&&(p.metadata?.countryEpisode as {number?:number}|undefined)?.number===next?.number&&p.metadata?.studioKey!==studioKey))throw new BadRequestException('This country already has a production draft. Complete or cancel it before creating another.');
-      if(!existing.some(p=>p.metadata?.studioKey===studioKey)&&(!post.countryEpisode||!next||post.countryEpisode.number!==next.number||post.countryEpisode.country!==next.country||date<next.dueDate))
-        throw new BadRequestException('World A to Z draft is not the next eligible country. Regenerate the day.');
+      const progress=worldProgress(existing.filter(p=>p.deliveryStatus===MediaDeliveryStatus.PUBLISHED),studioLocalDate());
+      const already=existing.some(p=>p.metadata?.studioKey===studioKey);
+      if(!already){
+        const ep=post.countryEpisode;
+        if(!validWorldEpisode(ep)||!progress||ep.number!==progress.number||date<progress.earliest||progress.completed.includes(worldPart(ep)))
+          throw new BadRequestException('World A to Z draft is not an eligible country part. Regenerate the day.');
+        if(existing.some(p=>sameWorldPart(p.metadata?.countryEpisode as StudioSlot['countryEpisode'],ep)))throw new BadRequestException('This country part already has a production draft or publication. Complete or cancel it before creating another.');
+      }
     }
     const body=studioBody(post);
     const content=await this.content.findOneAndUpdate(

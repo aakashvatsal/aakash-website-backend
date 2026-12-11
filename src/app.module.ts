@@ -37,6 +37,7 @@ import { SupplementsModule } from './modules/supplements/supplements.module';
 import { SystemModule } from './modules/system/system.module';
 import { TasksModule } from './modules/tasks/tasks.module';
 import { UniversalSearchModule } from './modules/universal-search/universal-search.module';
+import { WealthModule } from './modules/wealth/wealth.module';
 import { UsersModule } from './modules/users/users.module';
 
 @Module({
@@ -55,6 +56,7 @@ import { UsersModule } from './modules/users/users.module';
     ScheduleModule.forRoot(),
     AuthModule,
     UsersModule,
+    WealthModule,
     AiModule,
     ChatModule,
     MemoryModule,

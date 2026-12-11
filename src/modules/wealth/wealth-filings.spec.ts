@@ -1,0 +1,15 @@
+import {archiveUrl,parseFiling,parseNumber,uniqueQuarters,trailingScreen} from './wealth-filings';
+const url='https://nsearchives.nseindia.com/corporate/ixbrl/test.html';
+const rows=[['NSE Symbol','TATASTEEL'],['ISIN','INE081A01020'],['Description of presentation currency','INR'],['Nature of report standalone or consolidated','Consolidated'],['Reporting Type','Quarterly'],['Date of board meeting when results were approved','07-11-2026'],['Level of rounding used in financial results','Lakhs'],['Date of start of reporting period','01-07-2026','01-04-2026'],['Date of end of reporting period','30-09-2026','30-09-2026'],['Revenue from operations','65,43,624.00','1,26,23,053.00'],['Total profit (loss) for period','3,69,959.00','6,08,483.00'],['Finance costs','2,00,532.00'],['Diluted earnings (loss) per share from continuing and discontinued operations','2.94','4.8'],['Paid-up equity share capital','1,24,743.00'],['Face value of equity share capital','1']];
+const html=(r:string[][])=>'<table>'+r.map(c=>'<tr>'+c.map(x=>`<td>${x}</td>`).join('')+'</tr>').join('')+'</table>';
+const parse=(r=rows)=>parseFiling(html(r),url,'TATASTEEL','INE081A01020','2026-12-07T00:00:00Z');
+describe('Direct filing acquisition and normalization',()=>{
+ it('uses first quarter column, normalizes INR lakhs, keeps EPS per share',()=>expect(parse()).toMatchObject({periodEnd:'2026-09-30',revenue:654362400000,profit:36995900000,financeCost:20053200000,eps:2.94}));
+ it('rejects mismatched identities and scope',()=>{expect(()=>parse(rows.map(r=>r[0]==='ISIN'?[r[0],'OTHER']:r))).toThrow();expect(()=>parse(rows.map(r=>r[0]==='Nature of report standalone or consolidated'?[r[0],'Standalone']:r))).toThrow();});
+ it('rejects future approvals and invalid periods',()=>expect(()=>parse(rows.map(r=>r[0].includes('approved')?[r[0],'08-12-2026']:r))).toThrow());
+ it('preserves missing numbers and negative parentheses',()=>{expect(parseNumber('')).toBeNull();expect(parseNumber('(1,234.50)')).toBe(-1234.5);});
+ it('rejects arbitrary URL hosts, credentials and redirects via paths',()=>{expect(archiveUrl('https://evil.test/corporate/ixbrl/test.html')).toBeNull();expect(archiveUrl('https://nsearchives.nseindia.com@evil.test/corporate/ixbrl/test.html')).toBeNull();expect(archiveUrl(url+'?tracking=1')).toBe(url);});
+ it('detects conflicting same-period revisions',()=>{const a=parse();expect(uniqueQuarters([a,{...a,profit:1}]).conflict).toBe(true);});
+ it('does not annualize one quarter or duplicate quarters',()=>{const a=parse();expect(trailingScreen([a],100)).toBeNull();expect(trailingScreen([a,a,a,a],100)).toBeNull();});
+ it('requires four consecutive same-capital quarters',()=>{const a=parse();const q=[a,{...a,periodStart:'2026-04-01',periodEnd:'2026-06-30'},{...a,periodStart:'2026-01-01',periodEnd:'2026-03-31'},{...a,periodStart:'2025-10-01',periodEnd:'2025-12-31'}];expect(trailingScreen(q,117.6)?.pe).toBeCloseTo(10);expect(trailingScreen([q[0],{...q[1],paidUpCapital:5},q[2],q[3]],100)).toBeNull();});
+});
