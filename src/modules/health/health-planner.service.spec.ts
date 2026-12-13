@@ -144,7 +144,7 @@ describe('HealthPlannerService V2.6 storage/legacy safeguards', () => {
     ]);
   });
 
-  it('rolls coverage daily without regenerating existing planned days', async () => {
+  it('rolls coverage daily and refreshes future days only when adaptive inputs change', async () => {
     const service = Object.create(
       HealthPlannerService.prototype,
     ) as HealthPlannerService;
@@ -160,6 +160,7 @@ describe('HealthPlannerService V2.6 storage/legacy safeguards', () => {
       aheadDays: 7,
       forceRefresh: false,
       refreshStale: false,
+      refreshAdaptive: true,
       reason: 'daily_health_roll',
     });
   });
@@ -500,13 +501,15 @@ describe('HealthPlannerService V2.6 storage/legacy safeguards', () => {
     );
 
     expect(generatePlanDays).toHaveBeenCalledTimes(4);
-    expect(maxInFlight).toBe(2);
+    // Existing generation is intentionally sequential so meal history flows into the next batch.
+    expect(maxInFlight).toBe(1);
     expect(generatePlanDays).toHaveBeenNthCalledWith(
       1,
       dateKeys.slice(0, 2),
       '{}',
       {},
       'owner_refresh',
+      expect.any(Array),
     );
     expect(generatePlanDays).toHaveBeenNthCalledWith(
       2,
@@ -514,6 +517,7 @@ describe('HealthPlannerService V2.6 storage/legacy safeguards', () => {
       '{}',
       {},
       'owner_refresh',
+      expect.any(Array),
     );
     expect(generatePlanDays).toHaveBeenNthCalledWith(
       3,
@@ -521,6 +525,7 @@ describe('HealthPlannerService V2.6 storage/legacy safeguards', () => {
       '{}',
       {},
       'owner_refresh',
+      expect.any(Array),
     );
     expect(generatePlanDays).toHaveBeenNthCalledWith(
       4,
@@ -528,6 +533,7 @@ describe('HealthPlannerService V2.6 storage/legacy safeguards', () => {
       '{}',
       {},
       'owner_refresh',
+      expect.any(Array),
     );
     expect(
       batches.flatMap((batch) => batch.data.days.map((day) => day.dateKey)),

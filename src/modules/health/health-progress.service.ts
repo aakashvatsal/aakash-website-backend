@@ -205,6 +205,8 @@ type RangeSources = {
 
 @Injectable()
 export class HealthProgressService {
+  // Share only concurrent read-side history calculations, never a completed snapshot.
+  private readonly historyInFlight = new Map<string, Promise<DailyComparison[]>>();
   private readonly logger = new Logger(HealthProgressService.name);
 
   constructor(
@@ -371,7 +373,7 @@ export class HealthProgressService {
     );
     const today = this.getIstDateKey();
     const startDateKey = this.addDays(today, -(safeDays - 1));
-    const executions = await this.captureRange(startDateKey, today, true);
+    const executions = await this.readHistoryRange(startDateKey, today);
     const finalExecutions = executions.filter((item) => item.isFinal);
     const averageAdherence = this.average(
       finalExecutions.map((item) => item.overallAdherencePercentage),
@@ -442,7 +444,18 @@ export class HealthProgressService {
     );
     const today = this.getIstDateKey();
     const startDateKey = this.addDays(today, -(safeDays - 1));
-    return this.captureRange(startDateKey, today, true);
+    return this.readHistoryRange(startDateKey, today);
+  }
+
+  private readHistoryRange(start: string, end: string): Promise<DailyComparison[]> {
+    const key = `${start}:${end}`;
+    const existing = this.historyInFlight.get(key);
+    if (existing) return existing;
+    const pending = this.captureRange(start, end, true).finally(() => {
+      if (this.historyInFlight.get(key) === pending) this.historyInFlight.delete(key);
+    });
+    this.historyInFlight.set(key, pending);
+    return pending;
   }
 
   async listReviews(periodType?: HealthPlanReviewPeriod, limit = 12) {

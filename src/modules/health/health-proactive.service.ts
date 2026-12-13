@@ -123,12 +123,13 @@ export class HealthProactiveService {
     await this.syncAttention();
     const items = await this.attentionModel
       .find({ isActive: true, status })
-      .sort({ priority: -1, lastSeenAt: -1 })
-      .limit(Math.min(100, Math.max(1, limit)))
+      .sort({ lastSeenAt: -1 })
       .lean()
       .exec();
+    const priorityOrder = { professional_review: 5, important: 4, review: 3, action: 2, info: 1 };
+    items.sort((a,b) => priorityOrder[b.priority] - priorityOrder[a.priority]);
     return {
-      items,
+      items: items.slice(0, Math.min(100, Math.max(1, limit))),
       counts: await this.attentionCounts(),
     };
   }
@@ -451,9 +452,13 @@ export class HealthProactiveService {
   }
 
   private async syncAttention() {
-    const intelligence = await this.intelligenceService.getIntelligence(30);
+    const [intelligence, adaptiveRequests] = await Promise.all([
+      this.intelligenceService.getIntelligence(30),
+      this.plannerService.getAdaptiveCareRequests(),
+    ]);
     const now = new Date();
     const candidates = [
+      ...adaptiveRequests,
       ...intelligence.attention.map((item) => ({
         key: item.key,
         priority: this.attentionPriority(item.key, item.severity),

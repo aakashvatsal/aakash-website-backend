@@ -16,6 +16,7 @@ import { UpdateProductUsageDto } from './dto/update-product-usage.dto';
 import {
   Product,
   ProductDocument,
+  ProductCategory,
   ProductStatus,
   ProductType,
   RepurchaseStatus,
@@ -74,11 +75,9 @@ export class ProductsService {
 
     const status =
       dto.status ??
-      this.calculateAutomaticStatus(
-        productType,
-        remainingPercentage,
-        Boolean(dto.openedAt),
-      );
+      (productType === ProductType.CONSUMABLE && initialQuantity <= 0
+        ? (dto.openedAt ? ProductStatus.IN_USE : ProductStatus.AVAILABLE)
+        : this.calculateAutomaticStatus(productType, remainingPercentage, Boolean(dto.openedAt)));
 
     const usagePerDay = this.calculateUsagePerDay({
       quantityPerUse: dto.usage?.quantityPerUse,
@@ -268,6 +267,15 @@ export class ProductsService {
     };
   }
 
+  // Includes unavailable inventory so a stale configured routine cannot make an expired or finished product eligible again.
+  async findHealthPlanningProducts() {
+    const products = await this.productModel.find({
+      category: { $in: [ProductCategory.SKINCARE, ProductCategory.HAIRCARE, ProductCategory.PERSONAL_CARE, ProductCategory.SUPPLEMENT, ProductCategory.MEDICINE, ProductCategory.FITNESS, ProductCategory.FOOD, ProductCategory.MEDITATION] },
+      isActive: true,
+    }).sort({ category: 1, name: 1, _id: 1 }).lean();
+    return { products };
+  }
+
   async findCurrentProducts() {
     const products = await this.productModel
       .find({
@@ -358,6 +366,8 @@ export class ProductsService {
 
     if (dto.usage !== undefined) {
       this.applyUsageUpdate(product, dto.usage);
+      // An explicitly chosen status must not be overwritten by an incidental stock edit.
+      if (dto.status !== undefined) product.status = dto.status;
     }
 
     if (dto.purchase !== undefined) {
@@ -1017,7 +1027,9 @@ export class ProductsService {
 
       if (product.expiresAt && product.expiresAt.getTime() < Date.now()) {
         product.status = ProductStatus.EXPIRED;
-      } else if (product.productType === ProductType.CONSUMABLE) {
+      } else if (product.productType === ProductType.CONSUMABLE &&
+        (product.usage?.initialQuantity ?? 0) > 0 &&
+        [ProductStatus.AVAILABLE, ProductStatus.IN_USE, ProductStatus.LOW].includes(product.status)) {
         const percentage = product.usage?.remainingPercentage ?? 0;
 
         product.status = this.calculateAutomaticStatus(
@@ -1104,7 +1116,7 @@ export class ProductsService {
 
     product.usage.lastUpdatedAt = new Date();
 
-    if (product.productType === ProductType.CONSUMABLE) {
+    if (product.productType === ProductType.CONSUMABLE && initialQuantity > 0) {
       product.status = this.calculateAutomaticStatus(
         product.productType,
         remainingPercentage,

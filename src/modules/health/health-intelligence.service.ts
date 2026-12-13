@@ -133,6 +133,7 @@ const TREND_META: Record<TrendMetricKey, { label: string; unit: string }> = {
 
 @Injectable()
 export class HealthIntelligenceService {
+  private readonly intelligenceInFlight = new Map<number, ReturnType<HealthIntelligenceService['computeIntelligence']>>();
   constructor(
     private readonly progressService: HealthProgressService,
     @InjectModel(HealthGoal.name)
@@ -145,8 +146,18 @@ export class HealthIntelligenceService {
     private readonly ownerUpdateModel: Model<HealthOwnerUpdate>,
   ) {}
 
-  async getIntelligence(days = 30) {
+  getIntelligence(days = 30) {
     const safeDays = Math.min(90, Math.max(14, Math.round(days || 30)));
+    const existing = this.intelligenceInFlight.get(safeDays);
+    if (existing) return existing;
+    const pending = this.computeIntelligence(safeDays).finally(() => {
+      if (this.intelligenceInFlight.get(safeDays) === pending) this.intelligenceInFlight.delete(safeDays);
+    });
+    this.intelligenceInFlight.set(safeDays, pending);
+    return pending;
+  }
+
+  private async computeIntelligence(safeDays: number) {
     const [summary, executions, goals, photos, reports, ownerUpdates] =
       await Promise.all([
         this.progressService.getSummary(safeDays),

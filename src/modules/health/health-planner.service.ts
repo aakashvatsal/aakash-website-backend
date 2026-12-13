@@ -83,6 +83,7 @@ import {
 } from './schemas/health-source-report.schema';
 import { HealthOwnerUpdate } from './schemas/health-owner-update.schema';
 import { HealthStrategy } from './schemas/health-strategy.schema';
+import { adaptiveContextHash, buildAdaptiveRequests, compactPlanningContext, guardOwnedCareSteps, guardCarePurchaseRecommendations, inventoryForPlanning, shouldRefreshAdaptiveDay } from './health-adaptive-care';
 
 const TIMEZONE = 'Asia/Kolkata';
 // `aheadDays` is the public API field name for backwards compatibility, but
@@ -696,6 +697,7 @@ type EnsureOptions = {
   aheadDays?: number;
   forceRefresh?: boolean;
   refreshStale?: boolean;
+  refreshAdaptive?: boolean;
   reason: string;
 };
 
@@ -890,7 +892,7 @@ export class HealthPlannerService {
 
   getPolicy() {
     return {
-      version: 'health-os-v2.6',
+      version: 'health-os-v2.7-adaptive-care',
       timezone: TIMEZONE,
       coverage: {
         aheadDays: DEFAULT_AHEAD_DAYS,
@@ -898,7 +900,7 @@ export class HealthPlannerService {
         minimumFutureCoverageDays: 6,
       },
       automation: {
-        dailyAiRefresh: '05:30 Asia/Kolkata',
+        dailyAiRefresh: '05:30 Asia/Kolkata (refresh future unlocked days after material inventory, goals or evidence changes)',
         coverageRepair: 'Hourly on the hour',
         weeklyStrategyRefresh: 'Monday 06:00 Asia/Kolkata',
         ownerLocksPreserved: true,
@@ -1040,6 +1042,15 @@ export class HealthPlannerService {
         ),
       },
     };
+  }
+
+  async getAdaptiveCareRequests() {
+    const [setup, settings, inventory] = await Promise.all([
+      this.getSetup(),
+      this.evidenceSettingsModel.findOne({ key: 'owner', isActive: true }).lean().exec(),
+      this.productsService.findHealthPlanningProducts(),
+    ]);
+    return buildAdaptiveRequests({ ...setup, products: inventory }, settings ?? {});
   }
 
   async upsertBaseline(dto: UpsertHealthBaselineDto) {
@@ -1749,7 +1760,7 @@ export class HealthPlannerService {
       );
     }
     const context = await this.buildPlanningContext();
-    const contextJson = this.compactJson(context, PLANNING_CONTEXT_MAX_CHARS);
+    const contextJson = compactPlanningContext(context, PLANNING_CONTEXT_MAX_CHARS);
     const contextHash = this.hash(contextJson);
     if (!force && setup.strategy?.contextHash === contextHash)
       return setup.strategy;
@@ -1841,7 +1852,7 @@ export class HealthPlannerService {
       }
       const current = setup.strategy;
       const enrichedStrategy = await this.enrichMarketAvailability(
-        result.data,
+        guardCarePurchaseRecommendations(result.data, context),
         setup.baseline.location,
       );
       const strategy = await this.strategyModel
@@ -1928,6 +1939,31 @@ export class HealthPlannerService {
     return null;
   }
 
+  // A calendar read needs readiness and strategy, not the product inventory,
+  // full evidence metadata, purchase recommendations or storage diagnostics.
+  private async getWindowReadiness() {
+    const [baseline, activeGoalCount, photos, reports, strategy] = await Promise.all([
+      this.baselineModel.findOne({ key: 'owner', isActive: true }).lean().exec(),
+      this.goalModel.countDocuments({ isActive: true, status: HealthGoalStatus.ACTIVE }).exec(),
+      this.photoModel.find({ isActive: true }).select('category').sort({ takenAt: -1 }).limit(80).lean().exec(),
+      this.sourceReportModel.find({ isActive: true }).select('_id').sort({ reportDate: -1 }).limit(40).lean().exec(),
+      this.strategyModel.findOne({ key: 'owner', isActive: true }).lean().exec(),
+    ]);
+    const photoCounts = Object.values(HealthPhotoCategory).reduce<Record<string, number>>((counts, category) => {
+      counts[category] = photos.filter(photo => photo.category === category).length;
+      return counts;
+    }, {});
+    return { strategy, readiness: {
+      baselineSaved: Boolean(baseline),
+      onboardingCompleted: Boolean(baseline?.onboardingCompleted),
+      activeGoalCount,
+      planReady: Boolean(baseline?.onboardingCompleted && activeGoalCount),
+      photoCounts,
+      sourceReportCount: reports.length,
+      prompts: this.setupPrompts(baseline, activeGoalCount, photoCounts, reports.length),
+    } };
+  }
+
   async getWindow(aheadDays = DEFAULT_AHEAD_DAYS) {
     const safeAheadDays = this.normalizeAheadDays(aheadDays);
     const today = this.getIstDateKey();
@@ -1942,7 +1978,7 @@ export class HealthPlannerService {
         .sort({ dateKey: 1 })
         .lean()
         .exec(),
-      this.getSetup(),
+      this.getWindowReadiness(),
     ]);
     const plannedKeys = new Set(days.map((day) => day.dateKey));
     const missingDateKeys = expectedDateKeys.filter(
@@ -2018,13 +2054,9 @@ export class HealthPlannerService {
         .exec();
       stage = 'planning_context';
       const context = await this.buildPlanningContext();
-      const contextJson = this.compactJson(context, PLANNING_CONTEXT_MAX_CHARS);
+      const contextJson = compactPlanningContext(context, PLANNING_CONTEXT_MAX_CHARS);
       const contextHash = this.hash(contextJson);
-      let strategy = setup.strategy;
-      if (!strategy || strategy.contextHash !== contextHash) {
-        stage = 'strategy';
-        strategy = await this.generateStrategy(false);
-      }
+      const adaptiveHash = adaptiveContextHash(context);
       const existingByDate = new Map(existing.map((day) => [day.dateKey, day]));
       const targetDateKeys = expectedDateKeys.filter((dateKey) => {
         const current = existingByDate.get(dateKey);
@@ -2035,6 +2067,8 @@ export class HealthPlannerService {
         )
           return false;
         if (options.forceRefresh) return true;
+        // Do not automatically replace today's existing plan: execution may have begun.
+        if (options.refreshAdaptive && shouldRefreshAdaptiveDay(current, today, adaptiveHash)) return true;
         if (!options.refreshStale) return false;
         return (
           !isCurrentHealthPlanDayShape(current) ||
@@ -2047,6 +2081,11 @@ export class HealthPlannerService {
           generation: { generated: 0, reason: options.reason, contextHash },
         };
 
+      let strategy = setup.strategy;
+      if (!strategy || strategy.contextHash !== contextHash) {
+        stage = 'strategy';
+        strategy = await this.generateStrategy(false);
+      }
       stage = 'plan_generation';
       const generatedBatches = await this.generatePlanDayBatches(
         targetDateKeys,
@@ -2059,6 +2098,7 @@ export class HealthPlannerService {
         (batch) => batch.data.days,
       );
       this.assertGeneratedDates(generatedDays, targetDateKeys);
+      guardOwnedCareSteps({ days: generatedDays }, context);
       const generationMetaByDate = new Map<
         string,
         { model: string; responseId: string }
@@ -2076,16 +2116,16 @@ export class HealthPlannerService {
         context.configuredSupplements,
       );
       stage = 'plan_persistence';
-      await Promise.all(
+      const persisted = await Promise.all(
         generatedDays.map(async (rawDay) => {
           const day = rawDay as Record<string, unknown>;
           const dateKey = String(day.dateKey);
           const current = existingByDate.get(dateKey);
-          if (current?.lockedByOwner) return;
+          if (current?.lockedByOwner) return null;
           const generationMeta = generationMetaByDate.get(dateKey);
-          await this.planModel
+          const saved = await this.planModel
             .findOneAndUpdate(
-              { dateKey },
+              current ? { dateKey, lockedByOwner: { $ne: true }, status: HealthPlanStatus.PLANNED, version: current.version } : { dateKey, isActive: { $ne: true } },
               {
                 $set: {
                   ...day,
@@ -2094,6 +2134,7 @@ export class HealthPlannerService {
                   supplementSchedule,
                   labFollowUps: await this.labFollowUpsForDate(dateKey),
                   contextHash,
+                  adaptiveContextHash: adaptiveHash,
                   generationReason: options.reason,
                   aiModel: generationMeta?.model ?? '',
                   aiResponseId: generationMeta?.responseId ?? '',
@@ -2108,20 +2149,25 @@ export class HealthPlannerService {
                 },
               },
               {
-                upsert: true,
+                upsert: !current,
                 new: true,
                 setDefaultsOnInsert: true,
                 runValidators: true,
               },
             )
             .exec();
+          return saved ? dateKey : null;
         }),
       );
+      const persistedDates = persisted.filter((date): date is string => Boolean(date));
+      if (persistedDates.length) {
+        await this.healthProgressService.syncPlanTasksForDates(persistedDates).catch(() => this.logger.warn('Health plan saved; routine task synchronization needs retry.'));
+      }
       return {
         ...(await this.getWindow(safeAheadDays)),
         generation: {
-          generated: generatedDays.length,
-          dateKeys: targetDateKeys,
+          generated: persistedDates.length,
+          dateKeys: persistedDates,
           reason: options.reason,
           contextHash,
           aiModel: [
@@ -2175,7 +2221,7 @@ export class HealthPlannerService {
         'This Health plan day is owner-locked. Unlock it before regenerating.',
       );
     const context = await this.buildPlanningContext();
-    const contextJson = this.compactJson(context, PLANNING_CONTEXT_MAX_CHARS);
+    const contextJson = compactPlanningContext(context, PLANNING_CONTEXT_MAX_CHARS);
     const contextHash = this.hash(contextJson);
     const strategy = await this.generateStrategy(false);
     const generated = await this.generatePlanDays(
@@ -2185,6 +2231,7 @@ export class HealthPlannerService {
       'owner_day_regenerate',
     );
     this.assertGeneratedDates(generated.data.days, [dateKey]);
+    guardOwnedCareSteps(generated.data, context);
     const day = generated.data.days[0] as Record<string, unknown>;
     await this.planModel
       .findOneAndUpdate(
@@ -2198,6 +2245,7 @@ export class HealthPlannerService {
               context.configuredSupplements,
             ),
             contextHash,
+            adaptiveContextHash: adaptiveContextHash(context),
             generationReason: 'owner_day_regenerate',
             aiModel: generated.model,
             aiResponseId: generated.responseId,
@@ -2268,6 +2316,7 @@ export class HealthPlannerService {
         aheadDays: DEFAULT_AHEAD_DAYS,
         forceRefresh: false,
         refreshStale: false,
+        refreshAdaptive: true,
         reason: 'daily_health_roll',
       });
     } catch (error) {
@@ -2366,7 +2415,7 @@ export class HealthPlannerService {
         .findOne({ key: 'owner', isActive: true })
         .lean()
         .exec(),
-      this.productsService.findCurrentProducts(),
+      this.productsService.findHealthPlanningProducts(),
       this.productsService.getWhatToBuyNext(),
     ]);
     return {
@@ -2399,7 +2448,7 @@ export class HealthPlannerService {
       skincareProducts,
       haircareProducts,
       intimateCareProducts,
-      productInventory: currentProducts,
+      productInventory: { products: inventoryForPlanning(currentProducts) },
       productPurchaseSignals: whatToBuyNext,
       recentOwnerUpdates: ownerUpdates.map((item) => ({
         domain: item.domain,
@@ -2826,22 +2875,6 @@ export class HealthPlannerService {
       }
     }
 
-    for (let index = 1; index < plan.days.length; index += 1) {
-      const previous = this.asRecord(plan.days[index - 1]);
-      const current = this.asRecord(plan.days[index]);
-      const previousPm = textList(this.asRecord(previous.skincare).evening)
-        .join(' ')
-        .toLowerCase();
-      const currentPm = textList(this.asRecord(current.skincare).evening)
-        .join(' ')
-        .toLowerCase();
-      if (previousPm && currentPm && previousPm === currentPm) {
-        issues.push(
-          `${this.asText(current.dateKey) || `day ${index + 1}`}: skincare PM exactly repeats the previous generated night; use the planned treatment/recovery rotation unless repetition is explicitly required.`,
-        );
-      }
-    }
-
     return issues;
   }
 
@@ -3057,11 +3090,13 @@ export class HealthPlannerService {
       'The baseline describes current state; goals describe desired state. Apply governance.sourcePriority strictly: professional instructions > explicit owner updates > connected objective data > structured health logs > task completion > AI inference.',
       'Respect governance.autonomy. Autonomous domains may be adjusted within recorded constraints; approval domains must be proposed but not silently changed; never/locked domains must never be changed by the AI.',
       'Explicit clinician, dietitian or trainer constraints override generic advice.',
+      'Use the owner\'s actual gym goal, experience, equipment and limitations. If a goal is missing do not invent one; use conservative general activity until clarified. Use existing report dates, measurements, units and reference ranges as evidence for food-first suggestions; never infer a deficiency or prescribe treatment from absent data.',
       'If gym planningMode is hsakaa, design the programming direction yourself. If it is trainer_program, preserve the trainer program and only adapt recovery/cardio/accessory guidance around it.',
       'TRAINING STRUCTURE: preserve three distinct daily movement blocks: a morning walk/run/jog conditioning session, a separate evening resistance-training session, and a separate easy normal walk. Do not collapse them into one workout.',
       'Treat photo analyses as visual observations only, never diagnoses. Treat uploaded report analysis as extracted evidence only; do not create a new diagnosis from it.',
       'Do not start, stop or change medication/supplement doses automatically. Existing supplement schedules are authoritative. For non-prescription supplements, you may recommend keep/add/replace/review/review_stop, but every change requires owner approval; medically prescribed items and review_stop recommendations require professional review.',
-      'PRODUCTS: use productInventory, configured skincare/haircare products, configuredSupplements and productPurchaseSignals when available, but Products OS is never a prerequisite for planning. HSAKAA must decide the clinically conservative OTC routine first, then mark what can use an owned product versus what should be shortlisted/bought/reviewed. Prefer keeping a suitable product the owner already has over adding another product.',
+      'Inventory availability and recorded adverse effects override convenience. Prefer suitable owned products, avoid duplicates, and do not use expired, empty, ordered or reaction-flagged products. Unknown formulation or compatibility requires review, not a guessed active ingredient or dose.',
+      'PRODUCTS: use productInventory, configured skincare/haircare products, configuredSupplements and productPurchaseSignals when available, but Products OS is never a prerequisite for planning. Start with the owner inventory, exact variants, documented ingredients and observed tolerance; find a suitable existing product for each needed slot before proposing a purchase. Explain why a product is used, paused or unnecessary. ADD only for a genuine unmet need; if a same-purpose product exists but suitability is uncertain, use REVIEW. Do not invent formulations or strengths.',
       'For skincare/haircare/bodycare, productRecommendations may name specific non-prescription/OTC candidate products and brands when useful. Always assess all three domains even when no products have been pre-entered. For skin, cover the practical core slots (cleanser, AM treatment decision, moisturizer, sunscreen, PM treatment/recovery). For hair, cover wash/cleanse and conditioning/scalp-care needs where relevant. For body care, cover cleansing, moisturising and exposed-skin sunscreen/treatment needs where relevant. KEEP/REVIEW may leave suggestedProductName empty when no new product is needed; ADD/REPLACE must provide a practical candidate product/form even when Products OS has no matching item yet. Never require the owner to pre-create a product before HSAKAA can recommend what to buy. For productRecommendations, set availabilityStatus=not_checked, availabilitySummary empty and availabilitySources empty; the system separately verifies public retail availability using only the saved location and product name.',
       'For supplements, explicitly assess protein powder and creatine plus every currently configured supplement, including vitamin D3, B12 and omega-3 when present. Each should receive a clear keep/add/replace/review/review_stop outcome rather than being silently omitted. If evidence is insufficient, use review rather than inventing a need. KEEP/REVIEW/REVIEW_STOP may leave suggestedProductName empty when the current supplement itself is the subject of the decision. ADD/REPLACE must provide a practical generic form/specification (and optionally a brand/product) even when Products OS has no matching item yet, so the owner can understand what to buy. Set availabilityStatus=not_checked and leave availabilitySummary/sources empty for later public market verification. Do not recommend hormones, steroids, prescription drugs or vague booster products.',
       'Use review_stop only to tell the owner that an existing supplement may warrant stopping/review based on explicit clinician instruction, documented report evidence, owner-reported side effects/interactions, or a clearly recorded reason. review_stop never executes a stop and requires owner approval; medically prescribed items require professional review.',
@@ -3089,8 +3124,10 @@ export class HealthPlannerService {
       'FOOD SPECIFICITY: every meal must contain exact food items and practical quantities. Never write only generic labels such as vegetables, mixed vegetables, sabzi, fruit, nuts, flour, atta, grains, protein or rice. Name the actual choice: e.g. spinach/bhindi/broccoli, whole-wheat atta/jowar flour, and brown/red/white basmati/hand-pounded/other explicit rice type. Include preparation, why it is there, and practical alternatives. Use the saved location to prefer foods that are realistically available locally. Include fruits and nuts/seeds only when they fit the plan rather than forcing them into every day.',
       'MEAL ROTATION: nutritionDiversityContext contains meals already selected elsewhere in the current rolling window. Do not repeat an entire day meal-for-meal. Keep calorie, macro and dietary constraints coherent while rotating practical food combinations, protein sources, grains, vegetables, fruit choices and preparation styles. The same exact primary-meal combination should appear no more than twice in a seven-day window and should not be repeated on consecutive days unless an explicit clinician/dietitian constraint requires it. Reusing useful staples is allowed; repeating the same full breakfast/lunch/dinner template is not.',
       'PERFORMANCE NUTRITION / SUPPLEMENTS: nutrition.performanceNutrition must contain explicit daily rows for creatine and protein powder, plus any other strategy recommendation that materially affects that day. Copy the strategy decision into action. If it is already configured/owner-approved, status=active and explain how it fits today without changing the saved dose/timing. If it is ADD/REPLACE and not configured, status=pending_approval, approvalRequired=true, state the exact form/specification to buy and how it would fit once approved, but do not invent or activate a dose. REVIEW/REVIEW_STOP uses status=review_required. If protein powder is unnecessary because exact meals already meet the protein target, use not_needed/not_needed_today and say so. Creatine and protein powder must never be silently omitted.',
+      'OWNED PRODUCT RULE: match an exact product name from supplied eligible inventory or active configured care products. Exclude expired, ordered, empty or reaction-flagged inventory products. Treat unknown ingredients or potential interactions as REVIEW. Prefer a simple effective routine; do not force product rotation or add purchases when suitable owned products suffice.',
       'CARE ROUTINES ARE THE DAILY SOURCE OF TRUTH: do not require a product to be pre-entered before writing the routine. Use configured/owned products where suitable; otherwise use the strategy recommendation. EVERY skincare, haircare and bodyCare step must begin with exactly one status tag: [OWNED] when an existing configured product can be used, [BUY] when an OTC product/form should be shortlisted before the step can be followed, or [REVIEW] when owner/professional confirmation is needed. Do not auto-purchase, auto-accept, or silently add prescription treatments.',
       'SKINCARE AM: return a complete ordered routine, not generic advice. Usually cover cleansing, an evidence-suitable treatment decision, moisturising when needed, and sunscreen as the final morning step. Vitamin C or caffeine/eye treatment may be selected when supported by the owner baseline/goals/tolerance; never force them just because they are examples.',
+      'CARE PROGRESSION: assess facial skin, neck, body and scalp separately. Respect local irritation and clinician directions; do not generalize a localized rash to permanent restriction of every tolerated product. Keep irritating actives off affected skin, use a simple recovery routine when needed, and state what owner feedback is needed before gradual reintroduction. Do not start multiple actives together or increase treatment without tolerance evidence. Do not use every owned active just because it exists. Use goal-specific, optional photo comparisons and report persistent symptoms for professional review. Never infer diagnosis or attractiveness from photos.',
       'SKINCARE PM: return the full ordered routine for that specific date. Use a deliberate weekly rotation of treatment nights versus recovery/barrier nights according to baseline, tolerance, photos and existing products. Adjacent generated days should not have an identical PM routine unless the strategy explicitly requires the same recovery routine. Avoid stacking irritating actives. Every step must say what to use, order, and any relevant frequency/usage note.',
       'BODY CARE: populate bodyCare every day with practical AM/PM steps such as cleansing, moisturising, exposed-body sunscreen and targeted OTC care only when supported. This is separate from intimate care.',
       'HAIRCARE: give the exact routine for that date and explicitly state wash day/non-wash day. Include product type/step order and timing. Use configured treatments if present; do not invent prescription scalp/hair medicines.',
@@ -3330,15 +3367,15 @@ export class HealthPlannerService {
       );
     if (!photoCounts.body)
       prompts.push(
-        'Add private body baseline photos (front/side/back where comfortable) for progress comparison.',
+        'Optional: add non-intimate private body photos if useful for your goals and comfortable.',
       );
     if (!photoCounts.skin)
       prompts.push(
-        'Add private skin photos (front/left/right or concern close-up) for routine progress tracking.',
+        'Optional: add private skin photos if useful for a skin goal.',
       );
     if (!photoCounts.hair)
       prompts.push(
-        'Add private hair photos (front/temples/top/crown) for progress tracking.',
+        'Optional: add private hair photos if useful for a hair goal.',
       );
     if (!sourceReportCount) {
       prompts.push(

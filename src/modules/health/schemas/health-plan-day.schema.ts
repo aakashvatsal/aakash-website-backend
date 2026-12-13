@@ -444,6 +444,9 @@ export class HealthPlanDay {
   @Prop({ required: true, trim: true, index: true })
   contextHash: string;
 
+  @Prop({ trim: true, default: '' })
+  adaptiveContextHash?: string;
+
   @Prop({ required: true, trim: true })
   generationReason: string;
 
