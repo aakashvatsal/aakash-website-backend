@@ -620,6 +620,8 @@ export class HealthProgressService {
         trackingCoveragePercentage: item.trackingCoveragePercentage,
         comparison: item.comparison,
         feedback: item.feedback,
+        tasks: (item.tasks ?? []).map(task => ({ domain: task.domain, label: task.label,
+          detail: task.detail, status: task.status, completedAt: task.completedAt })),
         isFinal: item.isFinal,
       })),
       reviews: reviews.map((review) => ({
@@ -1413,72 +1415,73 @@ export class HealthProgressService {
         );
       }
     }
-    if (plan.skincare.morning?.length) {
+    const executableCare = (steps: string[] = []) => steps.filter(step => !/^\[(BUY|REVIEW)\]/i.test(step));
+    if (executableCare(plan.skincare?.morning).length) {
       add(
         'skincare-am',
         'skincare',
         'Morning skincare',
-        plan.skincare.morning.join(' → '),
+        executableCare(plan.skincare?.morning).join(' → '),
         'morning',
       );
     }
-    if (plan.skincare.evening?.length) {
+    if (executableCare(plan.skincare?.evening).length) {
       add(
         'skincare-pm',
         'skincare',
         'Evening skincare',
-        plan.skincare.evening.join(' → '),
+        executableCare(plan.skincare?.evening).join(' → '),
         'evening',
       );
     }
-    if (plan.skincare.other?.length) {
+    if (executableCare(plan.skincare?.other).length) {
       add(
         'skincare-other',
         'skincare',
         'Other skincare step',
-        plan.skincare.other.join(' → '),
+        executableCare(plan.skincare?.other).join(' → '),
       );
     }
-    if (plan.bodyCare?.morning?.length) {
+    if (executableCare(plan.bodyCare?.morning).length) {
       add(
         'body-care-am',
         'bodycare',
         'Morning body care',
-        plan.bodyCare.morning.join(' → '),
+        executableCare(plan.bodyCare?.morning).join(' → '),
         'morning',
       );
     }
-    if (plan.bodyCare?.evening?.length) {
+    if (executableCare(plan.bodyCare?.evening).length) {
       add(
         'body-care-pm',
         'bodycare',
         'Evening body care',
-        plan.bodyCare.evening.join(' → '),
+        executableCare(plan.bodyCare?.evening).join(' → '),
         'evening',
       );
     }
-    if (plan.bodyCare?.other?.length) {
+    if (executableCare(plan.bodyCare?.other).length) {
       add(
         'body-care-other',
         'bodycare',
         'Other body-care step',
-        plan.bodyCare.other.join(' → '),
+        executableCare(plan.bodyCare?.other).join(' → '),
       );
     }
-    if (plan.haircare.routine?.length || plan.haircare.washDay) {
+    if (executableCare(plan.haircare?.routine).length) {
       add(
         'haircare',
         'haircare',
         plan.haircare.washDay ? 'Haircare + wash day' : 'Haircare routine',
-        plan.haircare.routine.join(' → '),
+        executableCare(plan.haircare?.routine).join(' → '),
       );
     }
-    if (plan.intimateCare.routine?.length) {
+    if (executableCare(plan.intimateCare?.routine).length) {
       add(
         'intimate-care',
         'intimateCare',
         'Private care routine',
-        plan.intimateCare.routine.join(' → '),
+        executableCare(plan.intimateCare?.routine).join(' → '),
       );
     }
     for (const [index, item] of (plan.labFollowUps ?? []).entries()) {

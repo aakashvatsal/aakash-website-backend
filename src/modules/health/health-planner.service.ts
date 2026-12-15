@@ -91,11 +91,11 @@ const TIMEZONE = 'Asia/Kolkata';
 // today + the next 6 calendar days, matching Media's seven-day rolling plan.
 const DEFAULT_AHEAD_DAYS = 7;
 const MAX_AHEAD_DAYS = 14;
-const LEASE_TTL_MS = 12 * 60 * 1000;
+const LEASE_TTL_MS = 30 * 60 * 1000;
 const STRATEGY_LEASE_TTL_MS = 6 * 60 * 1000;
 const STRATEGY_CONCURRENT_WAIT_MS = 45 * 1000;
 const STRATEGY_CONCURRENT_POLL_MS = 1500;
-const CONTEXT_LOOKBACK_DAYS = 28;
+const CONTEXT_LOOKBACK_DAYS = 8; // seven previous calendar days plus today (partial)
 const MAX_PHOTO_BYTES = 8 * 1024 * 1024;
 const MAX_SOURCE_REPORT_BYTES = 16 * 1024 * 1024;
 const PLANNING_CONTEXT_MAX_CHARS = 55_000;
@@ -698,6 +698,8 @@ type EnsureOptions = {
   forceRefresh?: boolean;
   refreshStale?: boolean;
   refreshAdaptive?: boolean;
+  maxDays?: number;
+  onlyDateKey?: string;
   reason: string;
 };
 
@@ -1752,16 +1754,17 @@ export class HealthPlannerService {
     return report.toObject();
   }
 
-  async generateStrategy(force = false) {
-    const setup = await this.getSetup();
-    if (!setup.readiness.planReady || !setup.baseline) {
+  async generateStrategy(force = false, suppliedContext?: Awaited<ReturnType<HealthPlannerService['buildPlanningContext']>>) {
+    const setup = await this.getWindowReadiness();
+    if (!setup.readiness.planReady) {
       throw new ConflictException(
         'Complete the Health baseline and add at least one active target before generating strategy.',
       );
     }
-    const context = await this.buildPlanningContext();
+    const context = suppliedContext ?? await this.buildPlanningContext();
     const contextJson = compactPlanningContext(context, PLANNING_CONTEXT_MAX_CHARS);
-    const contextHash = this.hash(contextJson);
+    // Strategy depends on material changes, not the clock or new routine output.
+    const contextHash = adaptiveContextHash(context);
     if (!force && setup.strategy?.contextHash === contextHash)
       return setup.strategy;
 
@@ -1853,7 +1856,7 @@ export class HealthPlannerService {
       const current = setup.strategy;
       const enrichedStrategy = await this.enrichMarketAvailability(
         guardCarePurchaseRecommendations(result.data, context),
-        setup.baseline.location,
+        context.baseline?.location,
       );
       const strategy = await this.strategyModel
         .findOneAndUpdate(
@@ -2015,8 +2018,9 @@ export class HealthPlannerService {
   async ensureRollingWindow(options: EnsureOptions) {
     let lease: RuntimeLeaseHandle | null = null;
     let stage = 'setup';
+    const persistedDates: string[] = [];
     try {
-      const setup = await this.getSetup();
+      const setup = await this.getWindowReadiness();
       if (!setup.readiness.planReady) {
         return {
           ...(await this.getWindow(options.aheadDays)),
@@ -2052,6 +2056,11 @@ export class HealthPlannerService {
         .sort({ dateKey: 1 })
         .lean()
         .exec();
+      // A covered, missing-only request should not rebuild context or call AI.
+      if (!options.forceRefresh && !options.refreshStale && !options.refreshAdaptive &&
+          expectedDateKeys.every(key => existing.some(day => day.dateKey === key))) {
+        return { ...(await this.getWindow(safeAheadDays)), generation: { generated: 0, reason: options.reason } };
+      }
       stage = 'planning_context';
       const context = await this.buildPlanningContext();
       const contextJson = compactPlanningContext(context, PLANNING_CONTEXT_MAX_CHARS);
@@ -2059,6 +2068,7 @@ export class HealthPlannerService {
       const adaptiveHash = adaptiveContextHash(context);
       const existingByDate = new Map(existing.map((day) => [day.dateKey, day]));
       const targetDateKeys = expectedDateKeys.filter((dateKey) => {
+        if (options.onlyDateKey && dateKey !== options.onlyDateKey) return false;
         const current = existingByDate.get(dateKey);
         if (!current) return true;
         if (
@@ -2068,13 +2078,14 @@ export class HealthPlannerService {
           return false;
         if (options.forceRefresh) return true;
         // Do not automatically replace today's existing plan: execution may have begun.
-        if (options.refreshAdaptive && shouldRefreshAdaptiveDay(current, today, adaptiveHash)) return true;
+        if (options.refreshAdaptive && dateKey > today && (shouldRefreshAdaptiveDay(current, today, adaptiveHash) ||
+          (dateKey === this.addDays(today, 1) && (!current.generatedAt || this.getIstDateKey(new Date(current.generatedAt)) !== today)))) return true;
         if (!options.refreshStale) return false;
         return (
           !isCurrentHealthPlanDayShape(current) ||
           current.contextHash !== contextHash
         );
-      });
+      }).slice(0, options.maxDays ?? expectedDateKeys.length);
       if (!targetDateKeys.length)
         return {
           ...(await this.getWindow(safeAheadDays)),
@@ -2082,87 +2093,75 @@ export class HealthPlannerService {
         };
 
       let strategy = setup.strategy;
-      if (!strategy || strategy.contextHash !== contextHash) {
+      if (!strategy || strategy.contextHash !== adaptiveHash) {
         stage = 'strategy';
-        strategy = await this.generateStrategy(false);
+        strategy = await this.generateStrategy(false, context);
       }
       stage = 'plan_generation';
       const generatedBatches = await this.generatePlanDayBatches(
-        targetDateKeys,
-        contextJson,
-        strategy,
-        options.reason,
-        existing.filter((day) => !targetDateKeys.includes(day.dateKey)),
+        targetDateKeys, contextJson, strategy, options.reason,
+        [...context.previousPlanDays, ...existing.filter(day => !targetDateKeys.includes(day.dateKey))],
+        async (batch) => {
+          // Persist a validated day immediately; a later AI failure must not lose it.
+          stage = 'plan_persistence';
+          guardOwnedCareSteps(batch.data, context);
+          const generatedAt = new Date();
+          const supplementSchedule = this.configuredSupplementSummary(
+            context.configuredSupplements,
+          );
+          stage = 'plan_persistence';
+          const persisted = await Promise.all(
+            batch.data.days.map(async (rawDay) => {
+              const day = rawDay as Record<string, unknown>;
+              const dateKey = String(day.dateKey);
+              const current = existingByDate.get(dateKey);
+              if (current?.lockedByOwner) return null;
+              const generationMeta = batch;
+              const saved = await this.planModel
+                .findOneAndUpdate(
+                  current ? { dateKey, isActive: true, lockedByOwner: { $ne: true }, status: HealthPlanStatus.PLANNED, version: current.version } : { dateKey, isActive: { $ne: true }, lockedByOwner: { $ne: true }, status: { $nin: [HealthPlanStatus.COMPLETED, HealthPlanStatus.SKIPPED] } },
+                  {
+                    $set: {
+                      ...day,
+                      dateKey,
+                      date: this.dateFromKey(dateKey),
+                      supplementSchedule,
+                      labFollowUps: await this.labFollowUpsForDate(dateKey),
+                      contextHash,
+                      adaptiveContextHash: adaptiveHash,
+                      generationReason: options.reason,
+                      aiModel: generationMeta?.model ?? '',
+                      aiResponseId: generationMeta?.responseId ?? '',
+                      generatedAt,
+                      version: (current?.version ?? 0) + 1,
+                      isActive: true,
+                    },
+                    $setOnInsert: {
+                      status: HealthPlanStatus.PLANNED,
+                      lockedByOwner: false,
+                      ownerNotes: '',
+                    },
+                  },
+                  {
+                    upsert: !current,
+                    new: true,
+                    setDefaultsOnInsert: true,
+                    runValidators: true,
+                  },
+                )
+                .exec();
+              return saved ? dateKey : null;
+            }),
+          );
+          const savedDates = persisted.filter((date): date is string => Boolean(date));
+          persistedDates.push(...savedDates);
+          if (savedDates.length) {
+            await this.healthProgressService.syncPlanTasksForDates(savedDates).catch(() => this.logger.warn('Health plan saved; routine task synchronization needs retry.'));
+          }
+          stage = 'plan_generation';
+        },
+        context,
       );
-      const generatedDays = generatedBatches.flatMap(
-        (batch) => batch.data.days,
-      );
-      this.assertGeneratedDates(generatedDays, targetDateKeys);
-      guardOwnedCareSteps({ days: generatedDays }, context);
-      const generationMetaByDate = new Map<
-        string,
-        { model: string; responseId: string }
-      >();
-      for (const batch of generatedBatches) {
-        for (const day of batch.data.days) {
-          generationMetaByDate.set(day.dateKey, {
-            model: batch.model,
-            responseId: batch.responseId,
-          });
-        }
-      }
-      const generatedAt = new Date();
-      const supplementSchedule = this.configuredSupplementSummary(
-        context.configuredSupplements,
-      );
-      stage = 'plan_persistence';
-      const persisted = await Promise.all(
-        generatedDays.map(async (rawDay) => {
-          const day = rawDay as Record<string, unknown>;
-          const dateKey = String(day.dateKey);
-          const current = existingByDate.get(dateKey);
-          if (current?.lockedByOwner) return null;
-          const generationMeta = generationMetaByDate.get(dateKey);
-          const saved = await this.planModel
-            .findOneAndUpdate(
-              current ? { dateKey, lockedByOwner: { $ne: true }, status: HealthPlanStatus.PLANNED, version: current.version } : { dateKey, isActive: { $ne: true } },
-              {
-                $set: {
-                  ...day,
-                  dateKey,
-                  date: this.dateFromKey(dateKey),
-                  supplementSchedule,
-                  labFollowUps: await this.labFollowUpsForDate(dateKey),
-                  contextHash,
-                  adaptiveContextHash: adaptiveHash,
-                  generationReason: options.reason,
-                  aiModel: generationMeta?.model ?? '',
-                  aiResponseId: generationMeta?.responseId ?? '',
-                  generatedAt,
-                  version: (current?.version ?? 0) + 1,
-                  isActive: true,
-                },
-                $setOnInsert: {
-                  status: HealthPlanStatus.PLANNED,
-                  lockedByOwner: false,
-                  ownerNotes: '',
-                },
-              },
-              {
-                upsert: !current,
-                new: true,
-                setDefaultsOnInsert: true,
-                runValidators: true,
-              },
-            )
-            .exec();
-          return saved ? dateKey : null;
-        }),
-      );
-      const persistedDates = persisted.filter((date): date is string => Boolean(date));
-      if (persistedDates.length) {
-        await this.healthProgressService.syncPlanTasksForDates(persistedDates).catch(() => this.logger.warn('Health plan saved; routine task synchronization needs retry.'));
-      }
       return {
         ...(await this.getWindow(safeAheadDays)),
         generation: {
@@ -2183,6 +2182,12 @@ export class HealthPlannerService {
       this.logger.error(
         `Health planner generation failed at ${stage}: ${detail}`,
       );
+      if (persistedDates.length) {
+        return { ...(await this.getWindow(options.aheadDays)), generation: {
+          generated: persistedDates.length, dateKeys: persistedDates, reason: options.reason,
+          error: `Generation stopped at ${stage}. Saved days were retained; retry remaining dates.`,
+        } };
+      }
       if (
         process.env.NODE_ENV !== 'production' &&
         error instanceof ServiceUnavailableException
@@ -2191,10 +2196,10 @@ export class HealthPlannerService {
       }
       throw new ServiceUnavailableException(
         process.env.NODE_ENV === 'production'
-          ? 'HSAKAA could not refresh the rolling Health plan. Existing plan days were kept unchanged.'
+          ? 'HSAKAA could not finish the Health plan. Check planner readiness, AI budget and backend generation logs, then retry missing dates.'
           : {
               message:
-                'HSAKAA could not refresh the rolling Health plan. Existing plan days were kept unchanged.',
+                'HSAKAA could not finish the Health plan. Check planner readiness, AI budget and backend generation logs, then retry missing dates.',
               stage,
               detail,
             },
@@ -2207,7 +2212,7 @@ export class HealthPlannerService {
   async regenerateDay(dateKey: string) {
     this.assertDateKey(dateKey);
     const today = this.getIstDateKey();
-    const maximum = this.addDays(today, MAX_AHEAD_DAYS);
+    const maximum = this.addDays(today, MAX_AHEAD_DAYS - 1);
     if (dateKey < today || dateKey > maximum)
       throw new BadRequestException(
         `Health plan regeneration is limited to ${today} through ${maximum}.`,
@@ -2220,53 +2225,16 @@ export class HealthPlannerService {
       throw new BadRequestException(
         'This Health plan day is owner-locked. Unlock it before regenerating.',
       );
-    const context = await this.buildPlanningContext();
-    const contextJson = compactPlanningContext(context, PLANNING_CONTEXT_MAX_CHARS);
-    const contextHash = this.hash(contextJson);
-    const strategy = await this.generateStrategy(false);
-    const generated = await this.generatePlanDays(
-      [dateKey],
-      contextJson,
-      strategy,
-      'owner_day_regenerate',
-    );
-    this.assertGeneratedDates(generated.data.days, [dateKey]);
-    guardOwnedCareSteps(generated.data, context);
-    const day = generated.data.days[0] as Record<string, unknown>;
-    await this.planModel
-      .findOneAndUpdate(
-        { dateKey },
-        {
-          $set: {
-            ...day,
-            dateKey,
-            date: this.dateFromKey(dateKey),
-            supplementSchedule: this.configuredSupplementSummary(
-              context.configuredSupplements,
-            ),
-            contextHash,
-            adaptiveContextHash: adaptiveContextHash(context),
-            generationReason: 'owner_day_regenerate',
-            aiModel: generated.model,
-            aiResponseId: generated.responseId,
-            generatedAt: new Date(),
-            version: (current?.version ?? 0) + 1,
-            isActive: true,
-          },
-          $setOnInsert: {
-            status: HealthPlanStatus.PLANNED,
-            lockedByOwner: false,
-            ownerNotes: '',
-          },
-        },
-        {
-          upsert: true,
-          new: true,
-          setDefaultsOnInsert: true,
-          runValidators: true,
-        },
-      )
-      .exec();
+    if (current && current.status !== HealthPlanStatus.PLANNED) {
+      throw new BadRequestException('Completed or skipped Health days cannot be regenerated.');
+    }
+    const result = await this.ensureRollingWindow({
+      aheadDays: MAX_AHEAD_DAYS, forceRefresh: true, onlyDateKey: dateKey,
+      reason: 'owner_day_regenerate',
+    });
+    if (!result.generation.generated) {
+      throw new ConflictException('Health day was not regenerated. Another run may be active or the day is protected.');
+    }
     return this.getWindow(DEFAULT_AHEAD_DAYS);
   }
 
@@ -2292,7 +2260,7 @@ export class HealthPlannerService {
   @Cron('0 0 * * * *', { timeZone: TIMEZONE })
   async repairCoverageCron() {
     try {
-      const setup = await this.getSetup();
+      const setup = await this.getWindowReadiness();
       if (!setup.readiness.planReady) return;
       await this.ensureRollingWindow({
         aheadDays: DEFAULT_AHEAD_DAYS,
@@ -2310,7 +2278,7 @@ export class HealthPlannerService {
   @Cron('0 30 5 * * *', { timeZone: TIMEZONE })
   async dailyRefreshCron() {
     try {
-      const setup = await this.getSetup();
+      const setup = await this.getWindowReadiness();
       if (!setup.readiness.planReady) return;
       await this.ensureRollingWindow({
         aheadDays: DEFAULT_AHEAD_DAYS,
@@ -2329,7 +2297,7 @@ export class HealthPlannerService {
   @Cron('0 0 6 * * 1', { timeZone: TIMEZONE })
   async weeklyStrategyCron() {
     try {
-      const setup = await this.getSetup();
+      const setup = await this.getWindowReadiness();
       if (!setup.readiness.planReady) return;
       await this.generateStrategy(true);
     } catch (error) {
@@ -2361,6 +2329,7 @@ export class HealthPlannerService {
       evidenceSettings,
       currentProducts,
       whatToBuyNext,
+      previousPlanDays, recentSkinLogs, recentHairLogs, recentIntimateLogs,
     ] = await Promise.all([
       this.baselineModel
         .findOne({ key: 'owner', isActive: true })
@@ -2409,7 +2378,7 @@ export class HealthPlannerService {
         .limit(40)
         .lean()
         .exec(),
-      this.healthProgressService.getPlanningEvidence(14),
+      this.healthProgressService.getPlanningEvidence(8),
       this.healthIntelligenceService.getPlanningEvidence(30),
       this.evidenceSettingsModel
         .findOne({ key: 'owner', isActive: true })
@@ -2417,9 +2386,19 @@ export class HealthPlannerService {
         .exec(),
       this.productsService.findHealthPlanningProducts(),
       this.productsService.getWhatToBuyNext(),
+      this.planModel.find({ dateKey: { $gte: from, $lt: today }, isActive: true }).sort({ dateKey: 1 }).lean().exec(),
+      this.skincareService.getLogs(from, today),
+      this.haircareService.getLogs(from, today),
+      this.intimateCareService.getLogs(from, today),
     ]);
     return {
       today,
+      previousPlanDays,
+      recentCareLogs: {
+        skincare: recentSkinLogs.map(log => ({ date: log.date, routineItems: log.routineItems, observation: log.observation, notes: log.notes })),
+        haircare: recentHairLogs.map(log => ({ date: log.date, routineItems: log.routineItems, observation: log.observation, wash: log.wash, notes: log.notes })),
+        intimateCare: recentIntimateLogs.map(log => ({ date: log.date, routineItems: log.routineItems, notes: log.notes })),
+      },
       baseline,
       goals,
       governance: {
@@ -2467,37 +2446,38 @@ export class HealthPlannerService {
     strategy: unknown,
     reason: string,
     referenceDays: unknown[] = [],
+    onBatch?: (batch: AiStructuredResponse<AiHealthPlan>) => Promise<void>,
+    fullContext?: Awaited<ReturnType<HealthPlannerService['buildPlanningContext']>>,
   ): Promise<Array<AiStructuredResponse<AiHealthPlan>>> {
-    const batchSize = 2;
+    const batchSize = 1;
     const batches: string[][] = [];
     for (let index = 0; index < dateKeys.length; index += batchSize) {
       batches.push(dateKeys.slice(index, index + batchSize));
     }
 
-    // Nutrition used to be generated in concurrent two-day batches. Each batch
-    // therefore saw the same context but not the meals selected by the other
-    // batches, which allowed the same "safe" meal template to repeat across
-    // most of the seven-day window. Generate the small batches sequentially and
-    // carry the already-used meal signatures forward.
     const generated: Array<AiStructuredResponse<AiHealthPlan>> = [];
-    let nutritionDiversityContext =
-      this.extractNutritionDiversityDays(referenceDays);
-
+    const references = [...referenceDays];
     for (const batch of batches) {
+      const from = this.addDays(batch[0], -7);
+      const before = references.filter(value => {
+        const date = this.asText(this.asRecord(value).dateKey);
+        return date >= from && date < batch[0];
+      });
       const result = await this.generatePlanDays(
-        batch,
-        contextJson,
-        strategy,
-        reason,
-        nutritionDiversityContext,
+        batch, contextJson, strategy, reason,
+        this.extractNutritionDiversityDays(before),
+        before.map(value => {
+          const day = this.asRecord(value);
+          return { dateKey: day.dateKey, status: day.status, skincare: day.skincare,
+            haircare: day.haircare, bodyCare: day.bodyCare, intimateCare: day.intimateCare,
+            training: this.asRecord(day.training).title, recoveryMode: day.recoveryMode };
+        }),
+        fullContext,
       );
+      this.assertGeneratedDates(result.data.days, batch);
+      if (onBatch) await onBatch(result);
       generated.push(result);
-      nutritionDiversityContext = [
-        ...nutritionDiversityContext,
-        ...this.extractNutritionDiversityDays(result.data.days),
-      ]
-        .sort((left, right) => left.dateKey.localeCompare(right.dateKey))
-        .slice(-7);
+      references.push(...result.data.days);
     }
 
     return generated;
@@ -2528,6 +2508,8 @@ export class HealthPlannerService {
     strategy: unknown,
     reason: string,
     nutritionDiversityContext: NutritionDiversityDay[] = [],
+    precedingPlanDays: unknown[] = [],
+    fullContext?: Awaited<ReturnType<HealthPlannerService['buildPlanningContext']>>,
   ): Promise<AiStructuredResponse<AiHealthPlan>> {
     const startedAt = Date.now();
     try {
@@ -2546,9 +2528,18 @@ export class HealthPlannerService {
             strategy,
             contextJson,
             nutritionDiversityContext,
+            precedingPlanDays,
+            actualCareLogs: fullContext?.recentCareLogs,
+            exactCareInventory: fullContext?.productInventory.products.filter(item => ['skincare','haircare','personal_care'].includes(item.category)).map(item => ({ name: item.name, category: item.category, subCategory: item.subCategory, routineEligible: item.routineEligible, availability: item.availability, ingredients: item.ingredients, usageInstructions: item.usageInstructions, sideEffectsObserved: item.sideEffectsObserved })),
+            actualCareExecution: fullContext?.recentPlanExecution.map(item => ({
+              dateKey: item.dateKey, isFinal: item.isFinal,
+              tasks: item.tasks.filter(task => ['skincare','haircare','bodycare','intimateCare'].includes(task.domain)),
+              feedback: item.feedback,
+            })),
           }),
         });
 
+      if (fullContext) guardOwnedCareSteps(result.data, fullContext);
       const specificityIssues = [
         ...this.findNutritionSpecificityIssues(result.data),
         ...this.findNutritionDiversityIssues(
@@ -2580,7 +2571,7 @@ export class HealthPlannerService {
           maxOutputTokens: 12000,
           instructions: [
             this.planInstructions(),
-            'The previous plan failed Health-plan completeness validation. Correct every issue below. Keep exact food specificity, preserve calorie/macro intent, rotate meals against nutritionDiversityContext, include creatine/protein decisions, and return complete tagged skin/hair/body routines for every date.',
+            'The previous plan failed Health-plan completeness validation. Correct every issue below. Keep exact food specificity, preserve calorie/macro intent, rotate meals against nutritionDiversityContext, include creatine/protein decisions, and return complete tagged skin/hair/body routines for every date. For unavailable or unsafe products use a concrete non-product recovery or hygiene action when appropriate; never label a product [DO].',
             ...specificityIssues.slice(0, 30).map((issue) => `- ${issue}`),
           ].join('\n'),
           input: JSON.stringify({
@@ -2589,8 +2580,17 @@ export class HealthPlannerService {
             strategy,
             contextJson,
             nutritionDiversityContext,
+            precedingPlanDays,
+            actualCareLogs: fullContext?.recentCareLogs,
+            exactCareInventory: fullContext?.productInventory.products.filter(item => ['skincare','haircare','personal_care'].includes(item.category)).map(item => ({ name: item.name, category: item.category, subCategory: item.subCategory, routineEligible: item.routineEligible, availability: item.availability, ingredients: item.ingredients, usageInstructions: item.usageInstructions, sideEffectsObserved: item.sideEffectsObserved })),
+            actualCareExecution: fullContext?.recentPlanExecution.map(item => ({
+              dateKey: item.dateKey, isFinal: item.isFinal,
+              tasks: item.tasks.filter(task => ['skincare','haircare','bodycare','intimateCare'].includes(task.domain)),
+              feedback: item.feedback,
+            })),
           }),
         });
+        if (fullContext) guardOwnedCareSteps(result.data, fullContext);
         const retryIssues = [
           ...this.findNutritionSpecificityIssues(result.data),
           ...this.findNutritionDiversityIssues(
@@ -2794,7 +2794,7 @@ export class HealthPlannerService {
 
   private findDailyRegimenCompletenessIssues(plan: AiHealthPlan): string[] {
     const issues: string[] = [];
-    const careTag = /^\[(OWNED|BUY|REVIEW)\]\s+/i;
+    const careTag = /^\[(OWNED|DO|BUY|REVIEW)\]\s+/i;
     const textList = (value: unknown): string[] =>
       Array.isArray(value)
         ? value.map((item) => this.asText(item)).filter(Boolean)
@@ -2858,18 +2858,22 @@ export class HealthPlannerService {
       const bodyEvening = textList(bodyCare.evening);
       const haircare = this.asRecord(day.haircare);
       const hairRoutine = textList(haircare.routine);
+      const intimateRoutine = textList(this.asRecord(day.intimateCare).routine);
       for (const [label, steps] of [
         ['skincare AM', skinMorning],
         ['skincare PM', skinEvening],
         ['body care AM', bodyMorning],
         ['body care PM', bodyEvening],
         ['haircare', hairRoutine],
+        ['intimate care', intimateRoutine],
       ] as const) {
         if (!steps.length) issues.push(`${dateKey}: ${label} cannot be empty.`);
+        if (steps.length && !steps.some(step => /^\[(OWNED|DO)\]/i.test(step))) issues.push(`${dateKey}: ${label} needs a concrete executable action, not only purchase/review.`);
+        if (steps.some(step => /^\[(OWNED|DO)\].*\b(?:if desired|if you want|optional|choose either)\b/i.test(step))) issues.push(`${dateKey}: ${label} must decide the action rather than offer optional choices.`);
         const untagged = steps.find((step) => !careTag.test(step));
         if (untagged) {
           issues.push(
-            `${dateKey}: ${label} steps must begin with [OWNED], [BUY], or [REVIEW].`,
+            `${dateKey}: ${label} steps must begin with [OWNED], [DO], [BUY], or [REVIEW].`,
           );
         }
       }
@@ -3125,10 +3129,12 @@ export class HealthPlannerService {
       'MEAL ROTATION: nutritionDiversityContext contains meals already selected elsewhere in the current rolling window. Do not repeat an entire day meal-for-meal. Keep calorie, macro and dietary constraints coherent while rotating practical food combinations, protein sources, grains, vegetables, fruit choices and preparation styles. The same exact primary-meal combination should appear no more than twice in a seven-day window and should not be repeated on consecutive days unless an explicit clinician/dietitian constraint requires it. Reusing useful staples is allowed; repeating the same full breakfast/lunch/dinner template is not.',
       'PERFORMANCE NUTRITION / SUPPLEMENTS: nutrition.performanceNutrition must contain explicit daily rows for creatine and protein powder, plus any other strategy recommendation that materially affects that day. Copy the strategy decision into action. If it is already configured/owner-approved, status=active and explain how it fits today without changing the saved dose/timing. If it is ADD/REPLACE and not configured, status=pending_approval, approvalRequired=true, state the exact form/specification to buy and how it would fit once approved, but do not invent or activate a dose. REVIEW/REVIEW_STOP uses status=review_required. If protein powder is unnecessary because exact meals already meet the protein target, use not_needed/not_needed_today and say so. Creatine and protein powder must never be silently omitted.',
       'OWNED PRODUCT RULE: match an exact product name from supplied eligible inventory or active configured care products. Exclude expired, ordered, empty or reaction-flagged inventory products. Treat unknown ingredients or potential interactions as REVIEW. Prefer a simple effective routine; do not force product rotation or add purchases when suitable owned products suffice.',
-      'CARE ROUTINES ARE THE DAILY SOURCE OF TRUTH: do not require a product to be pre-entered before writing the routine. Use configured/owned products where suitable; otherwise use the strategy recommendation. EVERY skincare, haircare and bodyCare step must begin with exactly one status tag: [OWNED] when an existing configured product can be used, [BUY] when an OTC product/form should be shortlisted before the step can be followed, or [REVIEW] when owner/professional confirmation is needed. Do not auto-purchase, auto-accept, or silently add prescription treatments.',
+       'CARE ROUTINES ARE THE DAILY SOURCE OF TRUTH. Give a decided executable AM/PM routine, not a menu of choices. Each step starts [OWNED] followed by the exact saved product name, then an action, area and timing/quantity where supported; [DO] is a concrete non-product action (e.g. rinse with water, rest from actives); [BUY] or [REVIEW] are separate pending decisions only when necessary. Put pending decisions in other/improvementFocus rather than replacing executable core steps when safe owned products are available. Never activate an unapproved treatment. Never invent a product or instructions for an unknown formulation.',
+      'SEVEN-DAY CONTINUITY: precedingPlanDays is the prior seven calendar dates relative to each target, not a list of completed activities. actualCareLogs, actualCareExecution and recentPlanExecution provide actual observations, completed/skipped/pending tasks and feedback from the last seven completed calendar days plus today so far. Do not treat planned, skipped, pending or missing logs as product use. Group-level checklist completion is weaker evidence than a product-level applied log and is not proof of every individual product being applied. Use actual use, tolerance, symptoms, recovery, and saved product schedules to decide exactly which single product or non-product action goes in each slot. Carry forward newly generated days for future rotation; never assume they were completed. If evidence is missing, choose a conservative stable routine rather than increasing treatment.',
+      'Avoid optional alternatives in the execution plan. Explicitly decide treatment versus recovery, wash versus no wash, and movement or rest. Say what to do and what to avoid today. Only rotate active treatments when evidence supports it; do not rotate just for variety. Keep treatment changes and purchases separate from the core routine. For intimate care, give at least one tagged [DO] hygiene step or [OWNED] exact approved configured product.', 
       'SKINCARE AM: return a complete ordered routine, not generic advice. Usually cover cleansing, an evidence-suitable treatment decision, moisturising when needed, and sunscreen as the final morning step. Vitamin C or caffeine/eye treatment may be selected when supported by the owner baseline/goals/tolerance; never force them just because they are examples.',
       'CARE PROGRESSION: assess facial skin, neck, body and scalp separately. Respect local irritation and clinician directions; do not generalize a localized rash to permanent restriction of every tolerated product. Keep irritating actives off affected skin, use a simple recovery routine when needed, and state what owner feedback is needed before gradual reintroduction. Do not start multiple actives together or increase treatment without tolerance evidence. Do not use every owned active just because it exists. Use goal-specific, optional photo comparisons and report persistent symptoms for professional review. Never infer diagnosis or attractiveness from photos.',
-      'SKINCARE PM: return the full ordered routine for that specific date. Use a deliberate weekly rotation of treatment nights versus recovery/barrier nights according to baseline, tolerance, photos and existing products. Adjacent generated days should not have an identical PM routine unless the strategy explicitly requires the same recovery routine. Avoid stacking irritating actives. Every step must say what to use, order, and any relevant frequency/usage note.',
+      'SKINCARE PM: return the full ordered routine for that specific date. Use a deliberate weekly rotation of treatment nights versus recovery/barrier nights according to baseline, tolerance, photos and existing products. Repeat a tolerated recovery routine when appropriate; do not force active rotation or escalation. Avoid stacking irritating actives. Every step must say what to use, order, and any relevant frequency/usage note.',
       'BODY CARE: populate bodyCare every day with practical AM/PM steps such as cleansing, moisturising, exposed-body sunscreen and targeted OTC care only when supported. This is separate from intimate care.',
       'HAIRCARE: give the exact routine for that date and explicitly state wash day/non-wash day. Include product type/step order and timing. Use configured treatments if present; do not invent prescription scalp/hair medicines.',
       'INTIMATE CARE: use only baseline notes and configured routine products. Keep guidance hygiene/routine-oriented, never request intimate photos, and escalate concerning symptoms to professional review rather than diagnosing.',

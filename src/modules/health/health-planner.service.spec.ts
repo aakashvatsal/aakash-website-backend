@@ -150,7 +150,7 @@ describe('HealthPlannerService V2.6 storage/legacy safeguards', () => {
     ) as HealthPlannerService;
     const ensureRollingWindow = jest.fn().mockResolvedValue({});
     Object.assign(service as unknown as Record<string, unknown>, {
-      getSetup: jest.fn().mockResolvedValue({ readiness: { planReady: true } }),
+      getWindowReadiness: jest.fn().mockResolvedValue({ readiness: { planReady: true } }),
       ensureRollingWindow,
     });
 
@@ -341,24 +341,25 @@ describe('HealthPlannerService V2.6 storage/legacy safeguards', () => {
       },
       skincare: {
         morning: [
-          '[BUY] Gentle cleanser',
+          '[OWNED] Gentle cleanser - wash face',
           '[REVIEW] Vitamin C treatment decision',
-          '[BUY] Lightweight moisturiser',
-          '[BUY] SPF 50 sunscreen',
+          '[OWNED] Lightweight moisturiser - apply',
+          '[OWNED] SPF 50 sunscreen - apply',
         ],
         evening: [
-          '[BUY] Gentle cleanser',
+          '[OWNED] Gentle cleanser - wash face',
           '[REVIEW] Recovery night',
-          '[BUY] Barrier moisturiser',
+          '[OWNED] Barrier moisturiser - apply',
         ],
       },
       bodyCare: {
-        morning: ['[BUY] Body moisturiser', '[BUY] Exposed-body SPF 50'],
-        evening: ['[BUY] Gentle body cleanser', '[BUY] Body moisturiser'],
+        morning: ['[OWNED] Body moisturiser - apply', '[OWNED] Exposed-body SPF 50 - apply'],
+        evening: ['[OWNED] Gentle body cleanser - wash', '[OWNED] Body moisturiser - apply'],
       },
       haircare: {
-        routine: ['[BUY] Gentle shampoo', '[BUY] Conditioner'],
+        routine: ['[OWNED] Gentle shampoo - wash', '[OWNED] Conditioner - apply'],
       },
+      intimateCare: { routine: ['[DO] Gentle external hygiene'] },
     };
 
     expect(
@@ -445,7 +446,7 @@ describe('HealthPlannerService V2.6 storage/legacy safeguards', () => {
     expect(issues).toEqual([]);
   });
 
-  it('splits an eight-day rolling generation into two-day AI batches', async () => {
+  it('splits an eight-day rolling generation into individual date batches', async () => {
     const service = Object.create(
       HealthPlannerService.prototype,
     ) as HealthPlannerService;
@@ -500,41 +501,12 @@ describe('HealthPlannerService V2.6 storage/legacy safeguards', () => {
       'owner_refresh',
     );
 
-    expect(generatePlanDays).toHaveBeenCalledTimes(4);
-    // Existing generation is intentionally sequential so meal history flows into the next batch.
+    expect(generatePlanDays).toHaveBeenCalledTimes(8);
     expect(maxInFlight).toBe(1);
-    expect(generatePlanDays).toHaveBeenNthCalledWith(
-      1,
-      dateKeys.slice(0, 2),
-      '{}',
-      {},
-      'owner_refresh',
-      expect.any(Array),
-    );
-    expect(generatePlanDays).toHaveBeenNthCalledWith(
-      2,
-      dateKeys.slice(2, 4),
-      '{}',
-      {},
-      'owner_refresh',
-      expect.any(Array),
-    );
-    expect(generatePlanDays).toHaveBeenNthCalledWith(
-      3,
-      dateKeys.slice(4, 6),
-      '{}',
-      {},
-      'owner_refresh',
-      expect.any(Array),
-    );
-    expect(generatePlanDays).toHaveBeenNthCalledWith(
-      4,
-      dateKeys.slice(6, 8),
-      '{}',
-      {},
-      'owner_refresh',
-      expect.any(Array),
-    );
+    dateKeys.forEach((dateKey, index) => {
+      expect(generatePlanDays).toHaveBeenNthCalledWith(index + 1, [dateKey], '{}', {},
+        'owner_refresh', expect.any(Array), expect.any(Array), undefined);
+    });
     expect(
       batches.flatMap((batch) => batch.data.days.map((day) => day.dateKey)),
     ).toEqual(dateKeys);

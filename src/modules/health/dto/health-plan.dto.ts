@@ -23,6 +23,12 @@ export class HealthPlanWindowQueryDto {
 
 export class EnsureHealthPlanDto {
   @IsOptional()
+  @IsInt()
+  @Min(1)
+  @Max(14)
+  maxDays?: number;
+
+  @IsOptional()
   @IsBoolean()
   forceRefresh?: boolean;
 

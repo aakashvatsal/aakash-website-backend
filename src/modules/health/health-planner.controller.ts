@@ -231,6 +231,7 @@ export class HealthPlannerController {
   ensure(@Body() dto: EnsureHealthPlanDto) {
     return this.healthPlannerService.ensureRollingWindow({
       aheadDays: dto.aheadDays,
+      maxDays: dto.maxDays,
       forceRefresh: dto.forceRefresh,
       refreshStale: dto.forceRefresh === true,
       reason: dto.forceRefresh ? 'owner_refresh' : 'owner_ensure',

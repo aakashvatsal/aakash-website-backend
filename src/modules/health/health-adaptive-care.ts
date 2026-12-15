@@ -43,13 +43,13 @@ function stable(v: any): any {
 }
 export function adaptiveContextHash(context: Row): string {
   const fields = ['baseline','goals','governance','productInventory','configuredSupplements','skincareProducts','haircareProducts','intimateCareProducts','uploadedHealthReportEvidence','recentPhotoAnalyses','recentOwnerUpdates'];
-  return createHash('sha256').update(JSON.stringify(stable({ revision: 'inventory-first-v1', ...Object.fromEntries(fields.map(k => [k,context[k]])) }))).digest('hex');
+  return createHash('sha256').update(JSON.stringify(stable({ revision: 'seven-day-execution-v2', ...Object.fromEntries(fields.map(k => [k,context[k]])) }))).digest('hex');
 }
 // Allocate space before serializing. Never cut an arbitrary JSON string mid-token.
 // Preserve the clinical/owner and inventory sections ahead of historical detail.
 export function compactPlanningContext(context: Row, maxChars: number): string {
   const priorities: Array<[string,number]> = [
-    ['baseline',6500],['goals',4000],['governance',1800],['productInventory',15000],['configuredSupplements',3500],['skincareProducts',2000],['haircareProducts',2000],['intimateCareProducts',1200],['uploadedHealthReportEvidence',6500],['recentOwnerUpdates',4500],['recentPhotoAnalyses',2000],['latestHealthReports',1500],['recentHealth',2200],['recentDiet',1000],['recentMeditation',500],['recentPlanExecution',1600],['recentProgressReviews',900],['healthIntelligence',1600],['productPurchaseSignals',700],['today',100],
+    ['today',100],['baseline',4500],['goals',2600],['governance',1400],['productInventory',10000],['configuredSupplements',2400],['skincareProducts',2500],['haircareProducts',2000],['intimateCareProducts',1000],['uploadedHealthReportEvidence',3500],['recentOwnerUpdates',3000],['recentCareLogs',6000],['recentPlanExecution',6500],['recentHealth',2700],['recentDiet',1200],['recentMeditation',400],['recentPhotoAnalyses',1200],['latestHealthReports',900],['recentProgressReviews',600],['healthIntelligence',1000],['productPurchaseSignals',300],
   ];
   const output: Row = {}; const omitted: string[] = [];
   const fit = (v: unknown, cap: number): unknown => {
@@ -66,7 +66,7 @@ export function compactPlanningContext(context: Row, maxChars: number): string {
     if (v && typeof v === 'object') {
       const entries = Object.entries(v); const out: Row = {};
       for (const [k,val] of entries) {
-        const candidate = fit(val, Math.max(60, Math.floor(cap / Math.max(1, Math.min(entries.length, 8)))));
+        const candidate = ['name','dateKey','date','status','domain','label','category','subCategory'].includes(k) && typeof val === 'string' ? val : fit(val, Math.max(60, Math.floor(cap / Math.max(1, Math.min(entries.length, 8)))));
         if (JSON.stringify({...out,[k]:candidate}).length <= cap) out[k] = candidate;
       }
       return out;
@@ -184,9 +184,9 @@ export function guardOwnedCareSteps(plan: {days: unknown[]}, context: Row, now =
   const normalize=(v:unknown)=>text(v).toLowerCase().replace(/[^\p{L}\p{N}]+/gu,' ').trim();
   const nameMatches=(step:string,name:string)=>name.length>=3 && (` ${step} `).includes(` ${name} `);
   const names=(domain:string) => {
-    const categories=domain==='bodyCare'?['personal_care']:domain==='skincare'?['skincare','personal_care']:['haircare'];
+    const categories=domain==='bodyCare'?['personal_care']:domain==='skincare'?['skincare','personal_care']:domain==='haircare'?['haircare']:[];
     const candidates=inventory.filter(p=>categories.includes(p.category));
-    const configured=domain==='skincare'?rows(context.skincareProducts):domain==='haircare'?rows(context.haircareProducts):[];
+    const configured=domain==='skincare'?rows(context.skincareProducts):domain==='haircare'?rows(context.haircareProducts):domain==='intimateCare'?rows(context.intimateCareProducts):[];
     const unsafeConfigured=(p:Row)=>Boolean(p.expiresAt && +new Date(p.expiresAt)<=+now)||p.medicallyPrescribed===true||(p.patchTestRequired===true&&p.patchTestCompleted!==true);
     const blocked=[...candidates.filter(p=>!p.routineEligible || !Array.isArray(p.ingredients) || !p.ingredients.length).map(p=>normalize(p.name)),...configured.filter(unsafeConfigured).map(p=>normalize(p.name))];
     const eligible=[...candidates.filter(p=>p.routineEligible && Array.isArray(p.ingredients) && p.ingredients.length).map(p=>normalize(p.name)),...configured.filter(p=>!unsafeConfigured(p)).map(p=>normalize(p.name))].filter(n=>n&&!blocked.includes(n));
@@ -194,7 +194,7 @@ export function guardOwnedCareSteps(plan: {days: unknown[]}, context: Row, now =
   };
   for (const value of plan.days) {
     const day=record(value);
-    for (const [domain,fields] of [['skincare',['morning','evening','other']],['haircare',['routine']],['bodyCare',['morning','evening','other']]] as const) {
+    for (const [domain,fields] of [['skincare',['morning','evening','other']],['haircare',['routine']],['bodyCare',['morning','evening','other']],['intimateCare',['routine']]] as const) {
       const routine=record(day[domain]); const {eligible,blocked}=names(domain);
       for (const field of fields) if (Array.isArray(routine[field])) routine[field]=routine[field].map((step:unknown)=>{
         if (typeof step!=='string') return step;
