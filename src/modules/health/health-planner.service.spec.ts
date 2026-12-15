@@ -366,6 +366,10 @@ describe('HealthPlannerService V2.6 storage/legacy safeguards', () => {
       internal.findDailyRegimenCompletenessIssues({ days: [completeDay] }),
     ).toEqual([]);
 
+    const reviewOnlyCore = internal.findDailyRegimenCompletenessIssues({days:[{...completeDay,skincare:{morning:['[REVIEW] Cleanser','[REVIEW] Moisturiser','[REVIEW] SPF 50 sunscreen','[DO] Rest from actives'],evening:completeDay.skincare.evening}}]});
+    expect(reviewOnlyCore.join(' ')).toContain('cleansing');
+    expect(reviewOnlyCore.join(' ')).toContain('sunscreen');
+
     const issues = internal.findDailyRegimenCompletenessIssues({
       days: [
         {

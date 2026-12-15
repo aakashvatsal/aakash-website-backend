@@ -43,13 +43,13 @@ function stable(v: any): any {
 }
 export function adaptiveContextHash(context: Row): string {
   const fields = ['baseline','goals','governance','productInventory','configuredSupplements','skincareProducts','haircareProducts','intimateCareProducts','uploadedHealthReportEvidence','recentPhotoAnalyses','recentOwnerUpdates'];
-  return createHash('sha256').update(JSON.stringify(stable({ revision: 'seven-day-execution-v2', ...Object.fromEntries(fields.map(k => [k,context[k]])) }))).digest('hex');
+  return createHash('sha256').update(JSON.stringify(stable({ revision: 'owned-care-routines-v3', ...Object.fromEntries(fields.map(k => [k,context[k]])) }))).digest('hex');
 }
 // Allocate space before serializing. Never cut an arbitrary JSON string mid-token.
 // Preserve the clinical/owner and inventory sections ahead of historical detail.
 export function compactPlanningContext(context: Row, maxChars: number): string {
   const priorities: Array<[string,number]> = [
-    ['today',100],['baseline',4500],['goals',2600],['governance',1400],['productInventory',10000],['configuredSupplements',2400],['skincareProducts',2500],['haircareProducts',2000],['intimateCareProducts',1000],['uploadedHealthReportEvidence',3500],['recentOwnerUpdates',3000],['recentCareLogs',6000],['recentPlanExecution',6500],['recentHealth',2700],['recentDiet',1200],['recentMeditation',400],['recentPhotoAnalyses',1200],['latestHealthReports',900],['recentProgressReviews',600],['healthIntelligence',1000],['productPurchaseSignals',300],
+    ['today',100],['baseline',4500],['goals',2600],['governance',1400],['productInventory',10000],['careProductResearch',3500],['configuredSupplements',2400],['skincareProducts',2500],['haircareProducts',2000],['intimateCareProducts',1000],['uploadedHealthReportEvidence',3500],['recentOwnerUpdates',3000],['recentCareLogs',6000],['recentPlanExecution',6500],['recentHealth',2700],['recentDiet',1200],['recentMeditation',400],['recentPhotoAnalyses',1200],['latestHealthReports',900],['recentProgressReviews',600],['healthIntelligence',1000],['productPurchaseSignals',300],
   ];
   const output: Row = {}; const omitted: string[] = [];
   const fit = (v: unknown, cap: number): unknown => {
@@ -81,7 +81,7 @@ export function compactPlanningContext(context: Row, maxChars: number): string {
     if (JSON.stringify({...output,[name]:next}).length <= maxChars - 1600) output[name]=next;
     else if (!omitted.includes(name)) omitted.push(name);
   }
-  output.contextLimitations = { policyRevision: 'inventory-first-v1', shortenedSections: omitted, instruction: 'Incomplete evidence is not proof of absence. Never invent missing products, ingredients, results or constraints; request review instead.' };
+  output.contextLimitations = { policyRevision: 'inventory-first-v1', shortenedSections: omitted, instruction: 'Missing ingredient lists do not prevent ordinary label-directed use of recognizable owned basic care products. Never invent ingredients, strengths or treatment schedules. Review genuine contraindications or ambiguous treatments only.' };
   return JSON.stringify(output);
 }
 export type AdaptiveRequest = { key: string; priority: HealthAttentionPriority; title: string; message: string; action: string; domain: string; sourceType: string; sourceKey: string; evidence: Record<string,unknown> };
@@ -115,7 +115,7 @@ export function buildAdaptiveRequests(setup: Row, settings: Row = {}, now = new 
     const id = p.id || key([p.name,p.brand]);
     if (p.sideEffectsObserved.length) add(`reaction:${id}:${key(p.sideEffectsObserved)}`,p.category,`Review reported reaction: ${p.name}`, 'You recorded side effects. Do not automatically include this product in a new care routine.', 'Review the reaction; seek professional advice for persistent or concerning symptoms.','/admin/health/products',HealthAttentionPriority.REVIEW);
     else if (p.availability==='expired'||p.availability==='empty'||['expired','finished'].includes(p.status)) add(`unavailable:${id}:${p.availability}`,p.category,`Review unavailable product: ${p.name}`, 'This product is expired or recorded as empty. It should not be used as an owned care step.', 'Update inventory and review whether replacement is necessary.','/admin/health/products',HealthAttentionPriority.IMPORTANT);
-    else if (p.routineEligible && (!Array.isArray(p.ingredients)||!p.ingredients.length)) add(`ingredients:${id}`,p.category,`Confirm ingredients: ${p.name}`, 'The inventory lacks formulation details, so compatibility and active ingredients cannot be confirmed.', 'Add the ingredient list from the label, if available; do not guess strengths.','/admin/health/products');
+    else if (p.routineEligible && !isBasicCareProduct(p) && (!Array.isArray(p.ingredients)||!p.ingredients.length)) add(`ingredients:${id}`,p.category,`Confirm ingredients: ${p.name}`, 'The inventory lacks formulation details, so compatibility and active ingredients cannot be confirmed.', 'Add the ingredient list from the label, if available; do not guess strengths.','/admin/health/products');
     else if (p.routineEligible && p.openedAt && (+now-+new Date(p.openedAt))/86400000>=28 && !p.benefitsObserved?.length && p.effectivenessScore==null) add(`feedback:${id}`,p.category,`How is ${p.name} working?`, 'You have had this product for a while and no effectiveness feedback is recorded. This is a check-in, not a clinical evaluation interval.', 'Record any benefits, irritation or lack of benefit in Products.','/admin/health/products');
   }
   const strategy=record(setup.strategy);
@@ -157,12 +157,35 @@ function careRole(value: unknown, domain: string) {
   const role=careRoles.find(([,pattern])=>pattern.test(v))?.[0];
   return domain==='bodycare' && role==='face_cleanser' ? 'body_cleanser' : role;
 }
+// Basic-care eligibility is independent of a complete INCI list. Do not infer
+// a drug, active strength, compatibility or dosing schedule from a brand alone.
+export function isBasicCareProduct(p: Row): boolean {
+  const identity = [p.name,p.variant,p.subCategory].map(normalizeCare).filter(Boolean).join(' ');
+  if (/\b(?:retinol|retinal|tretinoin|adapalene|benzoyl peroxide|salicylic acid|azelaic acid|glycolic acid|lactic acid|peel|medicated|dandruff|ketoconazole|scalpe pro|scalp pro|minoxidil|hydroquinone|steroid|antifungal|antibiotic|exfoliat\w*)\b/.test(identity)) return false;
+  // Niacinamide body lotion is an ordinary moisturizer; standalone serums are not.
+  if (/\b(?:serum|vitamin c|treatment|10 percent niacinamide)\b/.test(identity)) return false;
+  const role = careRole(identity, p.category === 'personal_care' ? 'bodycare' : p.category);
+  return ['face_cleanser','body_cleanser','sunscreen','moisturizer','shampoo','conditioner','underarm'].includes(role ?? '');
+}
+const hasIngredients = (p: Row) => Array.isArray(p.ingredients) && p.ingredients.some((v:unknown)=>Boolean(text(v)));
+const aliasesFor = (p: Row): string[] => [...new Set([
+  normalizeCare(p.name),
+  normalizeCare([p.brand,p.name].filter(Boolean).join(' ')),
+  normalizeCare([p.name,p.variant].filter(Boolean).join(' ')),
+  normalizeCare([p.brand,p.name,p.variant].filter(Boolean).join(' ')),
+].filter(n=>n.length>=3))];
+export function carePlanningCatalog(context: Row): Row[] {
+  return rows(record(context.productInventory).products).filter(p=>careCategories.has(p.category)).map(p=>({
+    ...p, exactNames: aliasesFor(p), basicCare: isBasicCareProduct(p),
+    eligibleForLabelDirectedRoutine: p.routineEligible === true && (isBasicCareProduct(p) || hasIngredients(p)),
+  }));
+}
 export function ownedCareCandidates(inventory: Row[], domain: string, proposed: string): Row[] {
   const categories=domain.toLowerCase()==='bodycare'||domain==='bodyCare'?['personal_care']:domain==='skincare'?['skincare']:domain==='haircare'?['haircare']:[];
   const role=careRole(proposed,domain.toLowerCase());
   const normalized=normalizeCare(proposed);
   return inventory.filter(p=>categories.includes(p.category) && p.routineEligible && (
-    (normalizeCare(p.name).length>=3 && (` ${normalized} `).includes(` ${normalizeCare(p.name)} `)) ||
+    (aliasesFor(p).some(name => (` ${normalized} `).includes(` ${name} `))) ||
     (role && role===(careRole(p.subCategory,domain.toLowerCase()) || careRole(p.name,domain.toLowerCase())))
   ));
 }
@@ -180,16 +203,16 @@ export function guardCarePurchaseRecommendations<T extends {productRecommendatio
 // Ownership is checked against the actual untruncated inventory, not the AI's claim.
 // An exact name is a conservative availability check, not a medical interaction checker.
 export function guardOwnedCareSteps(plan: {days: unknown[]}, context: Row, now = new Date()) {
-  const inventory=rows(record(context.productInventory).products);
-  const normalize=(v:unknown)=>text(v).toLowerCase().replace(/[^\p{L}\p{N}]+/gu,' ').trim();
+  const inventory=carePlanningCatalog(context);
+  const normalize=normalizeCare;
   const nameMatches=(step:string,name:string)=>name.length>=3 && (` ${step} `).includes(` ${name} `);
   const names=(domain:string) => {
     const categories=domain==='bodyCare'?['personal_care']:domain==='skincare'?['skincare','personal_care']:domain==='haircare'?['haircare']:[];
     const candidates=inventory.filter(p=>categories.includes(p.category));
     const configured=domain==='skincare'?rows(context.skincareProducts):domain==='haircare'?rows(context.haircareProducts):domain==='intimateCare'?rows(context.intimateCareProducts):[];
     const unsafeConfigured=(p:Row)=>Boolean(p.expiresAt && +new Date(p.expiresAt)<=+now)||p.medicallyPrescribed===true||(p.patchTestRequired===true&&p.patchTestCompleted!==true);
-    const blocked=[...candidates.filter(p=>!p.routineEligible || !Array.isArray(p.ingredients) || !p.ingredients.length).map(p=>normalize(p.name)),...configured.filter(unsafeConfigured).map(p=>normalize(p.name))];
-    const eligible=[...candidates.filter(p=>p.routineEligible && Array.isArray(p.ingredients) && p.ingredients.length).map(p=>normalize(p.name)),...configured.filter(p=>!unsafeConfigured(p)).map(p=>normalize(p.name))].filter(n=>n&&!blocked.includes(n));
+    const blocked=[...candidates.filter(p=>!p.routineEligible).flatMap(aliasesFor),...configured.filter(unsafeConfigured).flatMap(aliasesFor)];
+    const eligible=[...candidates.filter(p=>p.eligibleForLabelDirectedRoutine).flatMap(aliasesFor),...configured.filter(p=>!unsafeConfigured(p)).flatMap(aliasesFor)].filter(n=>n&&!blocked.includes(n));
     return {eligible,blocked};
   };
   for (const value of plan.days) {

@@ -48,7 +48,7 @@ import {
 } from './dto/health-owner-update.dto';
 import { UpdateHealthPlanDayDto } from './dto/health-plan.dto';
 import { HealthIntelligenceService } from './health-intelligence.service';
-import { HealthMarketResearchService } from './health-market-research.service';
+import { CareLabelFact, HealthMarketResearchService } from './health-market-research.service';
 import { HealthObjectStorageService } from './health-object-storage.service';
 import { HealthProgressService } from './health-progress.service';
 import { HealthService } from './health.service';
@@ -83,7 +83,7 @@ import {
 } from './schemas/health-source-report.schema';
 import { HealthOwnerUpdate } from './schemas/health-owner-update.schema';
 import { HealthStrategy } from './schemas/health-strategy.schema';
-import { adaptiveContextHash, buildAdaptiveRequests, compactPlanningContext, guardOwnedCareSteps, guardCarePurchaseRecommendations, inventoryForPlanning, shouldRefreshAdaptiveDay } from './health-adaptive-care';
+import { adaptiveContextHash, buildAdaptiveRequests, carePlanningCatalog, compactPlanningContext, guardOwnedCareSteps, guardCarePurchaseRecommendations, inventoryForPlanning, shouldRefreshAdaptiveDay } from './health-adaptive-care';
 
 const TIMEZONE = 'Asia/Kolkata';
 // `aheadDays` is the public API field name for backwards compatibility, but
@@ -1762,7 +1762,6 @@ export class HealthPlannerService {
       );
     }
     const context = suppliedContext ?? await this.buildPlanningContext();
-    const contextJson = compactPlanningContext(context, PLANNING_CONTEXT_MAX_CHARS);
     // Strategy depends on material changes, not the clock or new routine output.
     const contextHash = adaptiveContextHash(context);
     if (!force && setup.strategy?.contextHash === contextHash)
@@ -1794,6 +1793,8 @@ export class HealthPlannerService {
     const startedAt = Date.now();
     try {
       await this.aiUsage.assertBudget(HsakaaAiUsageFeature.HEALTH_PLANNER);
+      await this.enrichOwnedCareLabels(context);
+      const contextJson = compactPlanningContext(context, PLANNING_CONTEXT_MAX_CHARS);
       let result =
         await this.aiService.generateStructuredResponse<AiHealthStrategy>({
           name: 'hsakaa_health_strategy_v26',
@@ -2092,6 +2093,7 @@ export class HealthPlannerService {
           generation: { generated: 0, reason: options.reason, contextHash },
         };
 
+      await this.enrichOwnedCareLabels(context);
       let strategy = setup.strategy;
       if (!strategy || strategy.contextHash !== adaptiveHash) {
         stage = 'strategy';
@@ -2428,6 +2430,7 @@ export class HealthPlannerService {
       haircareProducts,
       intimateCareProducts,
       productInventory: { products: inventoryForPlanning(currentProducts) },
+      careProductResearch: [] as CareLabelFact[],
       productPurchaseSignals: whatToBuyNext,
       recentOwnerUpdates: ownerUpdates.map((item) => ({
         domain: item.domain,
@@ -2438,6 +2441,12 @@ export class HealthPlannerService {
       recentProgressReviews: executionEvidence.reviews,
       healthIntelligence,
     };
+  }
+
+  private async enrichOwnedCareLabels(context: Awaited<ReturnType<HealthPlannerService['buildPlanningContext']>>) {
+    if (context.careProductResearch.length) return;
+    const candidates = carePlanningCatalog(context).filter(p=>p.routineEligible && (!Array.isArray(p.ingredients) || !p.ingredients.length));
+    context.careProductResearch = await this.marketResearchService.researchCareLabels(candidates.map(p=>({name:String(p.name ?? ''),brand:typeof p.brand==='string'?p.brand:undefined,variant:typeof p.variant==='string'?p.variant:undefined})));
   }
 
   private async generatePlanDayBatches(
@@ -2530,7 +2539,8 @@ export class HealthPlannerService {
             nutritionDiversityContext,
             precedingPlanDays,
             actualCareLogs: fullContext?.recentCareLogs,
-            exactCareInventory: fullContext?.productInventory.products.filter(item => ['skincare','haircare','personal_care'].includes(item.category)).map(item => ({ name: item.name, category: item.category, subCategory: item.subCategory, routineEligible: item.routineEligible, availability: item.availability, ingredients: item.ingredients, usageInstructions: item.usageInstructions, sideEffectsObserved: item.sideEffectsObserved })),
+            exactCareInventory: fullContext ? carePlanningCatalog(fullContext) : undefined,
+            careProductResearch: fullContext?.careProductResearch,
             actualCareExecution: fullContext?.recentPlanExecution.map(item => ({
               dateKey: item.dateKey, isFinal: item.isFinal,
               tasks: item.tasks.filter(task => ['skincare','haircare','bodycare','intimateCare'].includes(task.domain)),
@@ -2571,7 +2581,7 @@ export class HealthPlannerService {
           maxOutputTokens: 12000,
           instructions: [
             this.planInstructions(),
-            'The previous plan failed Health-plan completeness validation. Correct every issue below. Keep exact food specificity, preserve calorie/macro intent, rotate meals against nutritionDiversityContext, include creatine/protein decisions, and return complete tagged skin/hair/body routines for every date. For unavailable or unsafe products use a concrete non-product recovery or hygiene action when appropriate; never label a product [DO].',
+            'The previous plan failed Health-plan completeness validation. Correct every issue below. Keep exact food specificity, preserve calorie/macro intent, rotate meals against nutritionDiversityContext, include creatine/protein decisions, and return complete tagged skin/hair/body routines for every date. For unavailable or unsafe products use a concrete non-product recovery, sun protection or hygiene action when appropriate; never label a product [DO]. Do not count [REVIEW]/[BUY] text as completing a core routine. Select eligible basic owned products directly; never request an ingredient list as a condition of ordinary basic care.',
             ...specificityIssues.slice(0, 30).map((issue) => `- ${issue}`),
           ].join('\n'),
           input: JSON.stringify({
@@ -2582,7 +2592,8 @@ export class HealthPlannerService {
             nutritionDiversityContext,
             precedingPlanDays,
             actualCareLogs: fullContext?.recentCareLogs,
-            exactCareInventory: fullContext?.productInventory.products.filter(item => ['skincare','haircare','personal_care'].includes(item.category)).map(item => ({ name: item.name, category: item.category, subCategory: item.subCategory, routineEligible: item.routineEligible, availability: item.availability, ingredients: item.ingredients, usageInstructions: item.usageInstructions, sideEffectsObserved: item.sideEffectsObserved })),
+            exactCareInventory: fullContext ? carePlanningCatalog(fullContext) : undefined,
+            careProductResearch: fullContext?.careProductResearch,
             actualCareExecution: fullContext?.recentPlanExecution.map(item => ({
               dateKey: item.dateKey, isFinal: item.isFinal,
               tasks: item.tasks.filter(task => ['skincare','haircare','bodycare','intimateCare'].includes(task.domain)),
@@ -2834,17 +2845,18 @@ export class HealthPlannerService {
       const skincare = this.asRecord(day.skincare);
       const skinMorning = textList(skincare.morning);
       const skinEvening = textList(skincare.evening);
-      const morningText = skinMorning.join(' ').toLowerCase();
-      const eveningText = skinEvening.join(' ').toLowerCase();
+      const executable = (steps: string[]) => steps.filter(step => /^\[(OWNED|DO)\]\s+/i.test(step));
+      const morningText = executable(skinMorning).join(' ').toLowerCase();
+      const eveningText = executable(skinEvening).join(' ').toLowerCase();
       if (!/(cleanser|cleanse|wash)/.test(morningText))
         issues.push(`${dateKey}: skincare AM must include cleansing.`);
       if (!/(moisturi[sz]|barrier|hydrating)/.test(morningText))
         issues.push(
           `${dateKey}: skincare AM must include a moisturiser/barrier decision.`,
         );
-      if (!/(sunscreen|spf)/.test(morningText))
+      if (!/(sunscreen|spf|sun protection|shade|protective clothing)/.test(morningText))
         issues.push(
-          `${dateKey}: skincare AM must end with an explicit sunscreen/SPF step.`,
+          `${dateKey}: skincare AM must include an executable sunscreen/SPF or non-product sun protection step if no safe sunscreen is available.`,
         );
       if (!/(cleanser|cleanse|wash)/.test(eveningText))
         issues.push(`${dateKey}: skincare PM must include cleansing.`);
@@ -2869,7 +2881,7 @@ export class HealthPlannerService {
       ] as const) {
         if (!steps.length) issues.push(`${dateKey}: ${label} cannot be empty.`);
         if (steps.length && !steps.some(step => /^\[(OWNED|DO)\]/i.test(step))) issues.push(`${dateKey}: ${label} needs a concrete executable action, not only purchase/review.`);
-        if (steps.some(step => /^\[(OWNED|DO)\].*\b(?:if desired|if you want|optional|choose either)\b/i.test(step))) issues.push(`${dateKey}: ${label} must decide the action rather than offer optional choices.`);
+        if (steps.some(step => /^\[(OWNED|DO)\].*\b(?:if desired|if you want|optional|choose either|if previously patch.tested|if already tolerated|confirm availability|confirm suitability)\b/i.test(step))) issues.push(`${dateKey}: ${label} must decide the action rather than offer optional choices.`);
         const untagged = steps.find((step) => !careTag.test(step));
         if (untagged) {
           issues.push(
@@ -3099,9 +3111,9 @@ export class HealthPlannerService {
       'TRAINING STRUCTURE: preserve three distinct daily movement blocks: a morning walk/run/jog conditioning session, a separate evening resistance-training session, and a separate easy normal walk. Do not collapse them into one workout.',
       'Treat photo analyses as visual observations only, never diagnoses. Treat uploaded report analysis as extracted evidence only; do not create a new diagnosis from it.',
       'Do not start, stop or change medication/supplement doses automatically. Existing supplement schedules are authoritative. For non-prescription supplements, you may recommend keep/add/replace/review/review_stop, but every change requires owner approval; medically prescribed items and review_stop recommendations require professional review.',
-      'Inventory availability and recorded adverse effects override convenience. Prefer suitable owned products, avoid duplicates, and do not use expired, empty, ordered or reaction-flagged products. Unknown formulation or compatibility requires review, not a guessed active ingredient or dose.',
+      'Inventory availability and recorded adverse effects override convenience. Prefer suitable owned products, avoid duplicates, and do not use expired, empty, ordered or reaction-flagged products. An empty ingredient list alone is NOT a contraindication for an owned recognizable ordinary cleanser, moisturizer, sunscreen, regular shampoo or deodorant; select it for normal external label-directed use on unaffected skin. Unknown treatment formulation, actual incompatibility or a reported reaction requires review; do not guess an active strength or dose.',
       'PRODUCTS: use productInventory, configured skincare/haircare products, configuredSupplements and productPurchaseSignals when available, but Products OS is never a prerequisite for planning. Start with the owner inventory, exact variants, documented ingredients and observed tolerance; find a suitable existing product for each needed slot before proposing a purchase. Explain why a product is used, paused or unnecessary. ADD only for a genuine unmet need; if a same-purpose product exists but suitability is uncertain, use REVIEW. Do not invent formulations or strengths.',
-      'For skincare/haircare/bodycare, productRecommendations may name specific non-prescription/OTC candidate products and brands when useful. Always assess all three domains even when no products have been pre-entered. For skin, cover the practical core slots (cleanser, AM treatment decision, moisturizer, sunscreen, PM treatment/recovery). For hair, cover wash/cleanse and conditioning/scalp-care needs where relevant. For body care, cover cleansing, moisturising and exposed-skin sunscreen/treatment needs where relevant. KEEP/REVIEW may leave suggestedProductName empty when no new product is needed; ADD/REPLACE must provide a practical candidate product/form even when Products OS has no matching item yet. Never require the owner to pre-create a product before HSAKAA can recommend what to buy. For productRecommendations, set availabilityStatus=not_checked, availabilitySummary empty and availabilitySources empty; the system separately verifies public retail availability using only the saved location and product name.',
+      'For skincare/haircare/bodycare, productRecommendations may name specific non-prescription/OTC candidate products and brands when useful. Always assess all three domains even when no products have been pre-entered. For existing eligible basic products select KEEP rather than REVIEW solely because the ingredient list is absent. Product research is label context only, not proof of tolerance. For skin, cover the practical core slots (cleanser, AM treatment decision, moisturizer, sunscreen, PM treatment/recovery). For hair, cover wash/cleanse and conditioning/scalp-care needs where relevant. For body care, cover cleansing, moisturising and exposed-skin sunscreen/treatment needs where relevant. KEEP/REVIEW may leave suggestedProductName empty when no new product is needed; ADD/REPLACE must provide a practical candidate product/form even when Products OS has no matching item yet. Never require the owner to pre-create a product before HSAKAA can recommend what to buy. For productRecommendations, set availabilityStatus=not_checked, availabilitySummary empty and availabilitySources empty; the system separately verifies public retail availability using only the saved location and product name.',
       'For supplements, explicitly assess protein powder and creatine plus every currently configured supplement, including vitamin D3, B12 and omega-3 when present. Each should receive a clear keep/add/replace/review/review_stop outcome rather than being silently omitted. If evidence is insufficient, use review rather than inventing a need. KEEP/REVIEW/REVIEW_STOP may leave suggestedProductName empty when the current supplement itself is the subject of the decision. ADD/REPLACE must provide a practical generic form/specification (and optionally a brand/product) even when Products OS has no matching item yet, so the owner can understand what to buy. Set availabilityStatus=not_checked and leave availabilitySummary/sources empty for later public market verification. Do not recommend hormones, steroids, prescription drugs or vague booster products.',
       'Use review_stop only to tell the owner that an existing supplement may warrant stopping/review based on explicit clinician instruction, documented report evidence, owner-reported side effects/interactions, or a clearly recorded reason. review_stop never executes a stop and requires owner approval; medically prescribed items require professional review.',
       'Location is planning context for food practicality and public retail verification only. Do not infer health facts from location.',
@@ -3128,8 +3140,8 @@ export class HealthPlannerService {
       'FOOD SPECIFICITY: every meal must contain exact food items and practical quantities. Never write only generic labels such as vegetables, mixed vegetables, sabzi, fruit, nuts, flour, atta, grains, protein or rice. Name the actual choice: e.g. spinach/bhindi/broccoli, whole-wheat atta/jowar flour, and brown/red/white basmati/hand-pounded/other explicit rice type. Include preparation, why it is there, and practical alternatives. Use the saved location to prefer foods that are realistically available locally. Include fruits and nuts/seeds only when they fit the plan rather than forcing them into every day.',
       'MEAL ROTATION: nutritionDiversityContext contains meals already selected elsewhere in the current rolling window. Do not repeat an entire day meal-for-meal. Keep calorie, macro and dietary constraints coherent while rotating practical food combinations, protein sources, grains, vegetables, fruit choices and preparation styles. The same exact primary-meal combination should appear no more than twice in a seven-day window and should not be repeated on consecutive days unless an explicit clinician/dietitian constraint requires it. Reusing useful staples is allowed; repeating the same full breakfast/lunch/dinner template is not.',
       'PERFORMANCE NUTRITION / SUPPLEMENTS: nutrition.performanceNutrition must contain explicit daily rows for creatine and protein powder, plus any other strategy recommendation that materially affects that day. Copy the strategy decision into action. If it is already configured/owner-approved, status=active and explain how it fits today without changing the saved dose/timing. If it is ADD/REPLACE and not configured, status=pending_approval, approvalRequired=true, state the exact form/specification to buy and how it would fit once approved, but do not invent or activate a dose. REVIEW/REVIEW_STOP uses status=review_required. If protein powder is unnecessary because exact meals already meet the protein target, use not_needed/not_needed_today and say so. Creatine and protein powder must never be silently omitted.',
-      'OWNED PRODUCT RULE: match an exact product name from supplied eligible inventory or active configured care products. Exclude expired, ordered, empty or reaction-flagged inventory products. Treat unknown ingredients or potential interactions as REVIEW. Prefer a simple effective routine; do not force product rotation or add purchases when suitable owned products suffice.',
-       'CARE ROUTINES ARE THE DAILY SOURCE OF TRUTH. Give a decided executable AM/PM routine, not a menu of choices. Each step starts [OWNED] followed by the exact saved product name, then an action, area and timing/quantity where supported; [DO] is a concrete non-product action (e.g. rinse with water, rest from actives); [BUY] or [REVIEW] are separate pending decisions only when necessary. Put pending decisions in other/improvementFocus rather than replacing executable core steps when safe owned products are available. Never activate an unapproved treatment. Never invent a product or instructions for an unknown formulation.',
+      'OWNED PRODUCT RULE: match an exact product name from supplied eligible inventory or active configured care products. Exclude expired, ordered, empty or reaction-flagged inventory products. Use the exactCareInventory catalog (including exactNames and basicCare). If eligibleForLabelDirectedRoutine is true for a basic product, missing ingredients alone are NOT a reason for REVIEW or a request to confirm ownership. Use ordinary label-directed care on unaffected skin. Use careProductResearch only as public manufacturer label evidence, not proof of tolerance or approval; an ambiguous lookup must never be used to infer a strength. Unknown treatment ingredients or actual safety concerns require review. A product name may identify its role without identifying every ingredient or variant. Prefer a simple effective routine; do not force product rotation or add purchases when suitable owned products suffice.',
+       'CARE ROUTINES ARE THE DAILY SOURCE OF TRUTH. Give a decided executable AM/PM routine, not a menu of choices. Each step starts [OWNED] followed immediately by the exact saved product name, then a dash and the action, area and timing/quantity where supported. Never prefix steps with another number; the UI numbers them. Do not say confirm availability, if tolerated, if desired, or if previously patch-tested as an instruction to apply. Decide now: use eligible basic care, or select recovery/no active if treatment readiness is not established; [DO] is a concrete non-product action (e.g. rinse with water, rest from actives); [BUY] or [REVIEW] are separate pending decisions only when necessary. Put pending decisions in other/improvementFocus rather than replacing executable core steps when safe owned products are available. Never activate an unapproved treatment. Never invent a product or instructions for an unknown formulation.',
       'SEVEN-DAY CONTINUITY: precedingPlanDays is the prior seven calendar dates relative to each target, not a list of completed activities. actualCareLogs, actualCareExecution and recentPlanExecution provide actual observations, completed/skipped/pending tasks and feedback from the last seven completed calendar days plus today so far. Do not treat planned, skipped, pending or missing logs as product use. Group-level checklist completion is weaker evidence than a product-level applied log and is not proof of every individual product being applied. Use actual use, tolerance, symptoms, recovery, and saved product schedules to decide exactly which single product or non-product action goes in each slot. Carry forward newly generated days for future rotation; never assume they were completed. If evidence is missing, choose a conservative stable routine rather than increasing treatment.',
       'Avoid optional alternatives in the execution plan. Explicitly decide treatment versus recovery, wash versus no wash, and movement or rest. Say what to do and what to avoid today. Only rotate active treatments when evidence supports it; do not rotate just for variety. Keep treatment changes and purchases separate from the core routine. For intimate care, give at least one tagged [DO] hygiene step or [OWNED] exact approved configured product.', 
       'SKINCARE AM: return a complete ordered routine, not generic advice. Usually cover cleansing, an evidence-suitable treatment decision, moisturising when needed, and sunscreen as the final morning step. Vitamin C or caffeine/eye treatment may be selected when supported by the owner baseline/goals/tolerance; never force them just because they are examples.',

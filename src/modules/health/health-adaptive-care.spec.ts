@@ -1,4 +1,4 @@
-import { adaptiveContextHash, buildAdaptiveRequests, compactPlanningContext, guardOwnedCareSteps, guardCarePurchaseRecommendations, hasGymGoal, inventoryForPlanning, shouldRefreshAdaptiveDay } from './health-adaptive-care';
+import { adaptiveContextHash, buildAdaptiveRequests, compactPlanningContext, carePlanningCatalog, guardOwnedCareSteps, guardCarePurchaseRecommendations, hasGymGoal, inventoryForPlanning, shouldRefreshAdaptiveDay } from './health-adaptive-care';
 const now = new Date('2026-12-13T00:00:00Z');
 const owned = { _id: 'one', name: 'Gentle Face Cleanser', category: 'skincare', status: 'in_use', ingredients: ['known label ingredient'] };
 const setup = { baseline: { onboardingCompleted: true }, goals: [], photos: [], sourceReports: [], products: { products: [] } };
@@ -23,9 +23,10 @@ describe('adaptive health care', () => {
     expect(products).toHaveLength(5);
     expect(products.map(p=>p.routineEligible)).toEqual([true,false,false,false,false]);
   });
-  it('asks about unknown ingredients and reported reactions', () => {
-    const r=buildAdaptiveRequests({...setup,products:{products:[{...owned,ingredients:[]},{...owned,_id:'two',sideEffectsObserved:['irritation']}]}},{},now);
-    expect(r.some(x=>x.key==='adaptive:ingredients:one')).toBe(true);
+  it('asks about unknown treatment ingredients and reported reactions, not ordinary cleanser ingredients', () => {
+    const r=buildAdaptiveRequests({...setup,products:{products:[{...owned,ingredients:[]},{...owned,_id:'two',sideEffectsObserved:['irritation']},{...owned,_id:'active',name:'Retinol 0.3%',ingredients:[]}]}},{},now);
+    expect(r.some(x=>x.key==='adaptive:ingredients:one')).toBe(false);
+    expect(r.some(x=>x.key==='adaptive:ingredients:active')).toBe(true);
     expect(r.some(x=>x.key.startsWith('adaptive:reaction:two'))).toBe(true);
   });
   it('does not suggest buying an already owned exact product',()=>{
@@ -99,5 +100,33 @@ describe('inventory-first care safeguards',()=>{
     expect(req.find(x=>x.key==='adaptive:skin_photo:baseline')?.evidence.path).toBe('/admin/health/skincare');
     expect(req.find(x=>x.key==='adaptive:hair_photo:baseline')?.evidence.path).toBe('/admin/health/haircare');
     expect(req.some(x=>x.key.startsWith('adaptive:body_photo'))).toBe(false);
+  });
+});
+
+
+describe('real owned basic care products without INCI lists', () => {
+  const products = [
+    ['CeraVe Face Wash','skincare'], ['Neutrogena Hydro Boost Gel','skincare'],
+    ['Minimalist Light Fluid SPF 50','skincare'], ['Bioderma Body Wash','personal_care'],
+    ['Minimalist Niacinamide Body Lotion','personal_care'], ['WishCare Body Sunscreen SPF 50','personal_care'],
+    ['Chemist at Play Underarm Roll-on','personal_care'], ['Sebamed Shampoo','haircare'],
+    ['Minimalist Retinol 0.3%','skincare'], ['Scalp Pro Shampoo','haircare'],
+  ].map(([name,category],i)=>({name,category,status:'in_use',_id:String(i),ingredients:[]}));
+  const context = {productInventory:{products:inventoryForPlanning({products},now)}};
+  it('keeps all eight recognizable basic products executable and uncertain treatments review-only',()=>{
+    const catalog = carePlanningCatalog(context);
+    expect(catalog.map(p=>p.eligibleForLabelDirectedRoutine)).toEqual([true,true,true,true,true,true,true,true,false,false]);
+    const day = {skincare:{morning:products.slice(0,3).map(p=>`[OWNED] ${p.name} - follow label on unaffected skin`),evening:['[OWNED] Minimalist Retinol 0.3% - apply']},bodyCare:{morning:products.slice(3,7).map(p=>`[OWNED] ${p.name} - use as directed`)},haircare:{routine:['[OWNED] Sebamed Shampoo - wash','[OWNED] Scalp Pro Shampoo - wash']}};
+    guardOwnedCareSteps({days:[day]},context,now);
+    expect([...day.skincare.morning,...day.bodyCare.morning,day.haircare.routine[0]].every(step=>step.startsWith('[OWNED]'))).toBe(true);
+    expect(day.skincare.evening[0]).toMatch(/^\[REVIEW\]/);
+    expect(day.haircare.routine[1]).toMatch(/^\[REVIEW\]/);
+  });
+  it('still rejects expired/reaction-flagged basic care and accepts a saved separate brand and product name',()=>{
+    const list = [{...products[0],status:'expired'},{...products[1],sideEffectsObserved:['burning']},{name:'Face Wash',brand:'Example',category:'skincare',status:'in_use',ingredients:[]}];
+    const day={skincare:{morning:['[OWNED] CeraVe Face Wash - wash','[OWNED] Neutrogena Hydro Boost Gel - apply','[OWNED] Example Face Wash - wash']}};
+    guardOwnedCareSteps({days:[day]},{productInventory:{products:inventoryForPlanning({products:list},now)}},now);
+    // A less-specific alias overlapping an unavailable product must not bypass the block.
+    expect(day.skincare.morning.map(s=>s.split(']')[0])).toEqual(['[REVIEW','[REVIEW','[OWNED']);
   });
 });
