@@ -1,4 +1,4 @@
-import { adaptiveContextHash, buildAdaptiveRequests, compactPlanningContext, carePlanningCatalog, guardOwnedCareSteps, repairBasicCareRoutines, guardCarePurchaseRecommendations, hasGymGoal, inventoryForPlanning, shouldRefreshAdaptiveDay } from './health-adaptive-care';
+import { adaptiveContextHash, buildAdaptiveRequests, compactPlanningContext, formatDailyCareInstructions, carePlanningCatalog, guardOwnedCareSteps, repairBasicCareRoutines, guardCarePurchaseRecommendations, hasGymGoal, inventoryForPlanning, shouldRefreshAdaptiveDay } from './health-adaptive-care';
 const now = new Date('2026-12-13T00:00:00Z');
 const owned = { _id: 'one', name: 'Gentle Face Cleanser', category: 'skincare', status: 'in_use', ingredients: ['known label ingredient'] };
 const setup = { baseline: { onboardingCompleted: true }, goals: [], photos: [], sourceReports: [], products: { products: [] } };
@@ -159,5 +159,31 @@ describe('repair of persisted generic care reviews', () => {
   it('respects explicit owner avoidance and keeps body sunscreen out of the face routine',()=>{
     const day={skincare:{morning:[review('Apply CeraVe Face Wash'),review('Apply WishCare Body Sunscreen SPF 50')],evening:[]}};
     expect(repairBasicCareRoutines({days:[day]},{...context,recentOwnerUpdates:[{update:'Do not use CeraVe Face Wash'}]})).toBe(0);
+  });
+});
+
+
+describe('concrete care routine presentation',()=>{
+  it('adds application amounts and moves no-treatment decisions out of product steps without introducing actives',()=>{
+    const inventory=inventoryForPlanning({products:[{...owned,name:'Neutrogena Hydro Boost Gel',ingredients:[]},{...owned,name:'CeraVe Face Wash',ingredients:[]}]},now);
+    const day={skincare:{morning:['[OWNED] CeraVe Face Wash - gently cleanse the face.','[DO] Skip treatment serums this morning.','[OWNED] Neutrogena Hydro Boost Gel - moisturise the face.'],evening:[],other:[] as string[]}};
+    const context={productInventory:{products:inventory}};
+    expect(formatDailyCareInstructions({days:[day]},context)).toBe(1);
+    expect(day.skincare.morning).toHaveLength(2);
+    expect(day.skincare.morning[1]).toContain('thin, even layer');
+    expect(day.skincare.other[0]).toContain('[NOTE] Morning treatment: Skip treatment serums');
+    expect(formatDailyCareInstructions({days:[day]},context)).toBe(0);
+  });
+});
+
+
+describe('verified active labels',()=>{
+  it('uses exact label evidence to resolve missing ingredients without overriding a reaction',()=>{
+    const product={...owned,name:'Minimalist Vitamin C 10%',brand:'Minimalist',ingredients:[]};
+    const fact={key:JSON.stringify([product.name,product.brand,'']),match:'exact',labelSummary:'Vitamin C 10% serum. Manufacturer directions.',sources:['https://example.com/official-label']};
+    const ctx={productInventory:{products:inventoryForPlanning({products:[product]},now)},careProductResearch:[fact]};
+    expect(carePlanningCatalog(ctx)[0].eligibleForLabelDirectedRoutine).toBe(true);
+    expect(carePlanningCatalog({...ctx,careProductResearch:[{...fact,match:'ambiguous'}]})[0].eligibleForLabelDirectedRoutine).toBe(false);
+    expect(carePlanningCatalog({...ctx,productInventory:{products:inventoryForPlanning({products:[{...product,sideEffectsObserved:['burning']}]},now)}})[0].eligibleForLabelDirectedRoutine).toBe(false);
   });
 });

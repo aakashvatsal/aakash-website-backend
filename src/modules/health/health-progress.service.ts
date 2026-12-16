@@ -1415,7 +1415,7 @@ export class HealthProgressService {
         );
       }
     }
-    const executableCare = (steps: string[] = []) => steps.filter(step => !/^\[(BUY|REVIEW)\]/i.test(step));
+    const executableCare = (steps: string[] = []) => steps.filter(step => !/^\[(BUY|REVIEW|NOTE)\]/i.test(step));
     if (executableCare(plan.skincare?.morning).length) {
       add(
         'skincare-am',

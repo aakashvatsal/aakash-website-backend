@@ -43,7 +43,7 @@ function stable(v: any): any {
 }
 export function adaptiveContextHash(context: Row): string {
   const fields = ['baseline','goals','governance','productInventory','configuredSupplements','skincareProducts','haircareProducts','intimateCareProducts','uploadedHealthReportEvidence','recentPhotoAnalyses','recentOwnerUpdates'];
-  return createHash('sha256').update(JSON.stringify(stable({ revision: 'owned-care-routines-v4', ...Object.fromEntries(fields.map(k => [k,context[k]])) }))).digest('hex');
+  return createHash('sha256').update(JSON.stringify(stable({ revision: 'owned-care-routines-v5', ...Object.fromEntries(fields.map(k => [k,context[k]])) }))).digest('hex');
 }
 // Allocate space before serializing. Never cut an arbitrary JSON string mid-token.
 // Preserve the clinical/owner and inventory sections ahead of historical detail.
@@ -175,10 +175,19 @@ const aliasesFor = (p: Row): string[] => [...new Set([
   normalizeCare([p.brand,p.name,p.variant].filter(Boolean).join(' ')),
 ].filter(n=>n.length>=3))];
 export function carePlanningCatalog(context: Row): Row[] {
-  return rows(record(context.productInventory).products).filter(p=>careCategories.has(p.category)).map(p=>({
-    ...p, exactNames: aliasesFor(p), basicCare: isBasicCareProduct(p),
-    eligibleForLabelDirectedRoutine: p.routineEligible === true && (isBasicCareProduct(p) || hasIngredients(p)),
-  }));
+  const facts = rows(context.careProductResearch);
+  return rows(record(context.productInventory).products).filter(p=>careCategories.has(p.category)).map(p=>{
+    const key = JSON.stringify([text(p.name),text(p.brand),text(p.variant)]);
+    const fact = facts.find(f=>f.key===key && f.match==='exact' && text(f.labelSummary) && Array.isArray(f.sources) && f.sources.some((url:unknown)=>typeof url==='string'&&/^https:\/\//i.test(url)));
+    const identity = [p.name,p.variant,p.subCategory].map(text).join(' ');
+    const active = identity.match(/\b(retinol|vitamin c|niacinamide|salicylic acid|azelaic acid|caffeine)\b/i)?.[0];
+    const strength = identity.match(/\d+(?:\.\d+)?\s*%/)?.[0];
+    // Only a cosmetic product whose named active and concentration agree with the verified label.
+    // This resolves missing ingredients, not reaction history, treatment readiness or prescription status.
+    const verifiedCosmetic = Boolean(p.category==='skincare' && active && strength && fact && normalizeCare(fact.labelSummary).includes(normalizeCare(active)) && String(fact.labelSummary).replace(/\s+/g,'').includes(strength.replace(/\s+/g,'')));
+    return {...p, exactNames: aliasesFor(p), basicCare: isBasicCareProduct(p), verifiedLabel: fact ? {summary:fact.labelSummary,sources:fact.sources} : undefined,
+      eligibleForLabelDirectedRoutine: p.routineEligible === true && (isBasicCareProduct(p) || hasIngredients(p) || verifiedCosmetic)};
+  });
 }
 export function ownedCareCandidates(inventory: Row[], domain: string, proposed: string): Row[] {
   const categories=domain.toLowerCase()==='bodycare'||domain==='bodyCare'?['personal_care']:domain==='skincare'?['skincare']:domain==='haircare'?['haircare']:[];
@@ -314,4 +323,49 @@ export function repairBasicCareRoutines(plan: {days: unknown[]}, context: Row): 
     }
   }
   return repaired;
+}
+
+// Render selected product actions with a practical amount and separate the treatment
+// decision from the numbered steps. Preserve the original instructions and warnings.
+// This is formatting, not an active-treatment selector or a medical dose engine.
+export function formatDailyCareInstructions(plan: {days: unknown[]}, context: Row): number {
+  const catalog = carePlanningCatalog(context);
+  let changes = 0;
+  for (const raw of plan.days) {
+    const day = record(raw);
+    for (const [domain, fields] of [['skincare',['morning','evening']],['bodyCare',['morning','evening']],['haircare',['routine']]] as const) {
+      const routine = record(day[domain]);
+      for (const field of fields) {
+        if (!Array.isArray(routine[field])) continue;
+        const steps: string[] = routine[field];
+        const decision: string[] = [];
+        const formatted = steps.flatMap(step => {
+          if (typeof step !== 'string') return [step];
+          const content = step.replace(/^\[DO\]\s*/i,'');
+          // Only move non-application treatment decisions, not substantive hygiene actions.
+          if (domain==='skincare' && /^\[DO\]/i.test(step) && /^(?:skip (?:all |treatment |facial )?(?:serums|actives|retinol|vitamin c|exfoliation)|(?:make this|use this) (?:a|as a) recovery night|recovery night:|no (?:active|treatment) serums)/i.test(content) && steps.some(x=>/^\[OWNED\]/i.test(x))) {
+            decision.push(content); return [];
+          }
+          if (!/^\[OWNED\]\s+/i.test(step)) return [step];
+          const match = step.match(/^\[OWNED\]\s+(.+?)\s+[-–—]\s+(.+)$/i);
+          if (!match) return [step];
+          const [, name, instructions] = match;
+          const identity = normalizeCare(name);
+          const p = catalog.find(p=>p.routineEligible && p.eligibleForLabelDirectedRoutine && aliasesFor(p).includes(identity));
+          // Existing quantified instructions and verified label directions take precedence.
+          if (!p || !p.basicCare || /\b(?:\d+(?:[.–-]\d+)?\s*(?:pumps?|drops?|ml|grams?|seconds?|minutes?|finger lengths?)|pea.sized|coin.sized|thin[ ,]+(?:even )?layer|label(?:led|.directed)? amount|small amount|thin[ ,]+(?:even )?layer|even layer|enough to)\b/i.test(instructions)) return [step];
+          const role = careRole([p.name,p.variant,p.subCategory].map(text).join(' '), domain);
+          const amount = role==='face_cleanser' ? 'Use a small coin-sized amount; follow the label.' : role==='body_cleanser' || role==='shampoo' ? 'Use a small amount (follow the product label) on wet skin or scalp.' : role==='moisturizer' ? (domain==='skincare' ? 'Start with a pea-sized amount for the face, spread in a thin, even layer.' : 'Use a thin, even layer.') : role==='sunscreen' ? (domain==='skincare' ? 'Use approximately two finger lengths for face and ears; adjust for exposed unaffected skin and follow the label.' : 'Use a generous, even layer per the label.') : role==='underarm' ? 'Use the label-directed amount on dry skin.' : role==='conditioner' ? 'Use the label-directed amount on hair lengths.' : '';
+          return [amount ? `[OWNED] ${name} - ${amount} ${instructions}` : step];
+        });
+        if (decision.length) {
+          const note = `[NOTE] ${field==='morning'?'Morning':'Evening'} treatment: ${decision.join(' ')}`;
+          const other = Array.isArray(routine.other) ? routine.other : [];
+          routine.other = [...new Set([...other, note])];
+        }
+        if (JSON.stringify(formatted)!==JSON.stringify(steps)) { routine[field]=formatted; changes++; }
+      }
+    }
+  }
+  return changes;
 }

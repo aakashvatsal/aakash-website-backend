@@ -221,6 +221,7 @@ export class AiService {
     verbosity?: 'low' | 'medium' | 'high';
     reasoningEffort?: ReasoningEffort;
     maxOutputTokens?: number;
+    timeoutMs?: number;
   }): Promise<AiStructuredResponse<T>> {
     const maxOutputTokens = this.parsePositiveInteger(
       params.maxOutputTokens === undefined
@@ -249,7 +250,7 @@ export class AiService {
       },
       max_output_tokens: maxOutputTokens,
       store: false,
-    });
+    }, params.timeoutMs ? { timeout: params.timeoutMs, maxRetries: 0 } : undefined);
 
     if (response.status && response.status !== 'completed') {
       const reason =

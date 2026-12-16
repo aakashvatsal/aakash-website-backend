@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 
 import {
   BadRequestException,
@@ -83,7 +83,7 @@ import {
 } from './schemas/health-source-report.schema';
 import { HealthOwnerUpdate } from './schemas/health-owner-update.schema';
 import { HealthStrategy } from './schemas/health-strategy.schema';
-import { adaptiveContextHash, buildAdaptiveRequests, carePlanningCatalog, compactPlanningContext, guardOwnedCareSteps, repairBasicCareRoutines, guardCarePurchaseRecommendations, inventoryForPlanning, shouldRefreshAdaptiveDay } from './health-adaptive-care';
+import { adaptiveContextHash, buildAdaptiveRequests, carePlanningCatalog, compactPlanningContext, formatDailyCareInstructions, guardOwnedCareSteps, repairBasicCareRoutines, guardCarePurchaseRecommendations, inventoryForPlanning, shouldRefreshAdaptiveDay } from './health-adaptive-care';
 
 const TIMEZONE = 'Asia/Kolkata';
 // `aheadDays` is the public API field name for backwards compatibility, but
@@ -91,6 +91,14 @@ const TIMEZONE = 'Asia/Kolkata';
 // today + the next 6 calendar days, matching Media's seven-day rolling plan.
 const DEFAULT_AHEAD_DAYS = 7;
 const MAX_AHEAD_DAYS = 14;
+const PREFILL_AHEAD_DAYS = 8;
+const JOB_LEASE_MS = 35 * 60 * 1000;
+type GenerationJob = {
+  _id: string; dateKey: string; force: boolean; priority: number;
+  state: 'queued' | 'running' | 'completed' | 'failed'; reason: string;
+  createdAt: Date; updatedAt: Date; nextRunAt: Date; attempts: number;
+  error?: string; savedVersion?: number; runToken?: string;
+};
 const LEASE_TTL_MS = 30 * 60 * 1000;
 const STRATEGY_LEASE_TTL_MS = 6 * 60 * 1000;
 const STRATEGY_CONCURRENT_WAIT_MS = 45 * 1000;
@@ -796,6 +804,10 @@ export class HealthPlannerService {
     private readonly runtimeLeases: HsakaaRuntimeLeaseService,
   ) {}
 
+  onApplicationBootstrap() {
+    void this.repairCoverageCron().catch(error => this.logger.warn(`Initial Health coverage check: ${this.errorMessage(error)}`));
+  }
+
   async resolveLocation(dto: ResolveHealthLocationDto) {
     const latitude = Number(dto.latitude);
     const longitude = Number(dto.longitude);
@@ -883,23 +895,23 @@ export class HealthPlannerService {
     const saved = created.toObject();
     if (dto.refreshPlan === false) return saved;
     try {
-      const result = await this.ensureRollingWindow({
-        aheadDays: DEFAULT_AHEAD_DAYS,
-        forceRefresh: true,
-        refreshStale: true,
-        reason: `owner_update:${dto.domain}`,
-      });
-      return { ...saved, generation: result.generation };
+      const window = await this.getWindow(DEFAULT_AHEAD_DAYS);
+      const dates = window.days.filter(day => day.status === HealthPlanStatus.PLANNED && !day.lockedByOwner).map(day => day.dateKey);
+      const jobIds: string[] = [];
+      const failedDates: string[] = [];
+      for (const date of dates) {
+        try { const job = await this.queueGeneration(date, true); if (job.jobId) jobIds.push(job.jobId); }
+        catch { failedDates.push(date); }
+      }
+      return { ...saved, generation: { generated: 0, queued: jobIds.length, jobIds, ...(failedDates.length ? {error: `Could not queue: ${failedDates.join(', ')}.`} : {}) } };
     } catch (error) {
-      // Feedback is already persisted. Tell the caller generation failed rather
-      // than encouraging it to submit the same update a second time.
       return { ...saved, generation: { generated: 0, error: this.errorMessage(error) } };
     }
   }
 
   getPolicy() {
     return {
-      version: 'health-os-v2.8-care-repair',
+      version: 'health-os-v2.9-durable-rolling-care',
       timezone: TIMEZONE,
       coverage: {
         aheadDays: DEFAULT_AHEAD_DAYS,
@@ -907,8 +919,8 @@ export class HealthPlannerService {
         minimumFutureCoverageDays: 6,
       },
       automation: {
-        dailyAiRefresh: '05:30 Asia/Kolkata (refresh future unlocked days after material inventory, goals or evidence changes)',
-        coverageRepair: 'Hourly on the hour',
+        dailyAiRefresh: '05:30 Asia/Kolkata (reassess tomorrow after coverage gaps)',
+        coverageRepair: 'Every 5 minutes; prefill the eighth day before midnight',
         weeklyStrategyRefresh: 'Monday 06:00 Asia/Kolkata',
         ownerLocksPreserved: true,
       },
@@ -1807,6 +1819,7 @@ export class HealthPlannerService {
           reasoningEffort: 'low',
           verbosity: 'medium',
           maxOutputTokens: 6000,
+          timeoutMs: 180_000,
           instructions: this.strategyInstructions(),
           input: contextJson,
         });
@@ -1838,6 +1851,7 @@ export class HealthPlannerService {
             reasoningEffort: 'low',
             verbosity: 'medium',
             maxOutputTokens: 6000,
+          timeoutMs: 180_000,
             instructions: [
               this.strategyInstructions(),
               'The previous strategy failed required recommendation validation. Correct every issue below. Use review when evidence is insufficient; do not invent a need to start or stop anything. ADD/REPLACE rows must state a practical candidate product/form even if Products OS is empty; KEEP/REVIEW/REVIEW_STOP may leave suggestedProductName empty.',
@@ -1997,6 +2011,7 @@ export class HealthPlannerService {
       policy: this.getPolicy(),
       setup: setup.readiness,
       strategy: setup.strategy,
+      automation: safeAheadDays === DEFAULT_AHEAD_DAYS ? await this.getCoverageAutomation(today).catch(() => undefined) : undefined,
       coverage: {
         today,
         throughDateKey,
@@ -2091,7 +2106,7 @@ export class HealthPlannerService {
           !isCurrentHealthPlanDayShape(current) ||
           current.contextHash !== contextHash
         );
-      }).slice(0, options.maxDays ?? expectedDateKeys.length);
+      }).sort((a, b) => Number(existingByDate.has(a)) - Number(existingByDate.has(b)) || a.localeCompare(b)).slice(0, options.maxDays ?? expectedDateKeys.length);
       if (!targetDateKeys.length)
         return {
           ...(await this.getWindow(safeAheadDays)),
@@ -2100,7 +2115,7 @@ export class HealthPlannerService {
 
       await this.enrichOwnedCareLabels(context);
       let strategy = setup.strategy;
-      if (!strategy || strategy.contextHash !== adaptiveHash) {
+      if (!strategy) {
         stage = 'strategy';
         strategy = await this.generateStrategy(false, context);
       }
@@ -2203,7 +2218,7 @@ export class HealthPlannerService {
       }
       throw new ServiceUnavailableException(
         process.env.NODE_ENV === 'production'
-          ? 'HSAKAA could not finish the Health plan. Check planner readiness, AI budget and backend generation logs, then retry missing dates.'
+          ? `Health generation failed at ${stage}. ${this.generationFailureHint(error)}`
           : {
               message:
                 'HSAKAA could not finish the Health plan. Check planner readiness, AI budget and backend generation logs, then retry missing dates.',
@@ -2234,7 +2249,7 @@ export class HealthPlannerService {
       const context = {productInventory: {products: inventoryForPlanning(products)}, skincareProducts, haircareProducts,recentOwnerUpdates};
       for (const day of days) {
         const draft = JSON.parse(JSON.stringify(day));
-        const count = repairBasicCareRoutines({days:[draft]},context);
+        const count = repairBasicCareRoutines({days:[draft]},context) + formatDailyCareInstructions({days:[draft]},context);
         if (!count) continue;
         const saved = await this.planModel.findOneAndUpdate(
           {dateKey:day.dateKey,isActive:true,status:HealthPlanStatus.PLANNED,lockedByOwner:{$ne:true},version:day.version},
@@ -2296,41 +2311,126 @@ export class HealthPlannerService {
     return result;
   }
 
-  @Cron('0 0 * * * *', { timeZone: TIMEZONE })
+  private generationFailureHint(error: unknown) {
+    const message = this.errorMessage(error);
+    if (this.aiUsage?.isBudgetExceeded(error) || /budget|quota|rate.limit|429/i.test(message)) return 'AI budget or provider rate limit reached. Check AI Usage and provider limits.';
+    if (/timeout|timed out|abort/i.test(message)) return 'AI/provider or database request timed out. Existing days retained.';
+    if (/remained incomplete|completeness|specificity/i.test(message)) return 'AI returned an incomplete plan after validation. See Health planner logs for failed checks.';
+    if (/duplicate key|11000/i.test(message)) return 'Concurrent write or protected date prevented saving. Refresh coverage.';
+    return 'Check Health planner logs. Existing valid routines were retained.';
+  }
+
+  private generationJobs() {
+    const db = this.planModel.db.db;
+    if (!db) throw new ServiceUnavailableException('Health database is not connected.');
+    return db.collection<GenerationJob>('health_generation_jobs');
+  }
+
+  private async getCoverageAutomation(today: string) {
+    const bufferDate = this.addDays(today, DEFAULT_AHEAD_DAYS);
+    const jobs = this.generationJobs();
+    const range = {dateKey: {$gte: today, $lte: bufferDate}};
+    const [buffer, queued, running, failure] = await Promise.all([
+      this.planModel.exists({dateKey:bufferDate,isActive:true}).exec(),
+      jobs.countDocuments({...range,state:'queued'}),
+      jobs.countDocuments({...range,state:'running'}),
+      jobs.find({...range,state:'failed'}).sort({updatedAt:-1}).limit(1).next(),
+    ]);
+    // Suppress historic errors if a subsequent job saved this date.
+    const resolved = failure ? await this.planModel.exists({dateKey:failure.dateKey,isActive:true,generatedAt:{$gte:failure.createdAt}}).exec() : null;
+    return {bufferDate,bufferReady:Boolean(buffer),queued,running,latestFailure: failure && !resolved ? {dateKey:failure.dateKey,error:failure.error,updatedAt:failure.updatedAt} : null};
+  }
+
+  async queueGeneration(dateKey?: string, force = false) {
+    const window = await this.getWindow(DEFAULT_AHEAD_DAYS);
+    if (!window.setup.planReady) throw new ConflictException('Complete Health onboarding and add an active goal first.');
+    const target = dateKey ?? window.coverage.missingDateKeys[0];
+    if (!target) return { jobId: null, state: 'completed' as const };
+    this.assertDateKey(target);
+    if (target < window.coverage.today || target > window.coverage.throughDateKey) throw new BadRequestException('Select a date in the seven-day Health window.');
+    const current = window.days.find(day => day.dateKey === target);
+    if (force && current && (current.lockedByOwner || current.status !== HealthPlanStatus.PLANNED)) throw new ConflictException('This day is completed, skipped or owner-locked.');
+    const now = new Date();
+    const job: GenerationJob = { _id: randomUUID(), dateKey: target, force, priority: force ? 2 : 0, state: 'queued', reason: force ? 'owner_day_regenerate' : 'owner_ensure', attempts: 0, createdAt: now, updatedAt: now, nextRunAt: now };
+    await this.generationJobs().insertOne(job);
+    void this.processGenerationJobs().catch(error => this.logger.warn(`Health job dispatch: ${this.errorMessage(error)}`));
+    return { jobId: job._id, state: job.state };
+  }
+
+  async getGenerationJob(id: string) {
+    if (!/^[0-9a-f-]{36}$/i.test(id)) throw new BadRequestException('Invalid Health generation job ID.');
+    const job = await this.generationJobs().findOne({ _id: id });
+    if (!job) throw new NotFoundException('Health generation job not found.');
+    return { jobId: job._id, state: job.state, dateKey: job.dateKey, attempts: job.attempts, error: job.error, savedVersion: job.savedVersion, updatedAt: job.updatedAt };
+  }
+
+  @Cron('*/20 * * * * *', { timeZone: TIMEZONE })
+  async processGenerationJobs() {
+    const lease = await this.runtimeLeases.acquire('health-planner:generation-worker', JOB_LEASE_MS);
+    if (!lease) return;
+    try {
+      const jobs = this.generationJobs();
+      const now = new Date();
+      const runToken = randomUUID();
+      const job = await jobs.findOneAndUpdate({ $or: [
+        { state: 'queued', nextRunAt: { $lte: now } },
+        { state: 'running', updatedAt: { $lte: new Date(+now - JOB_LEASE_MS) } },
+      ] }, { $set: { state: 'running', updatedAt: now, runToken }, $inc: { attempts: 1 } }, { sort: { priority: 1, createdAt: 1 }, returnDocument: 'after' });
+      if (!job) return;
+      const finish = (state: GenerationJob['state'], extra: Partial<GenerationJob> = {}) => jobs.updateOne({ _id: job._id, runToken }, { $set: { state, updatedAt: new Date(), ...extra } });
+      try {
+        const today = this.getIstDateKey();
+        if (job.dateKey < today || job.dateKey > this.addDays(today, MAX_AHEAD_DAYS - 1)) throw new Error('Date no longer in planning horizon.');
+        const previous = await this.planModel.findOne({dateKey:job.dateKey,isActive:true}).lean().exec();
+        const reason = `${job.reason}:${job._id}`;
+        if (previous && (!job.force || previous.generationReason === reason)) { await finish('completed', { savedVersion: previous.version, error: '' }); return; }
+        if (previous && (previous.lockedByOwner || previous.status !== HealthPlanStatus.PLANNED)) throw new Error('Day is completed, skipped or owner-locked.');
+        const result = await this.ensureRollingWindow({aheadDays: MAX_AHEAD_DAYS, onlyDateKey: job.dateKey, maxDays: 1, forceRefresh: job.force, reason});
+        const g = result.generation as { generated: number; skipped?: string; error?: string; dateKeys?: string[] };
+        if (g.skipped === 'another_planner_run_is_active') {
+          await finish('queued', { nextRunAt: new Date(Date.now() + 30_000), error: 'Waiting for another planner run.' }); return;
+        }
+        const saved = await this.planModel.findOne({dateKey:job.dateKey,isActive:true}).lean().exec();
+        if (!saved || (job.force && (saved.version <= (previous?.version ?? 0) || !g.dateKeys?.includes(job.dateKey)))) throw new Error(g.error || g.skipped || 'No new version was saved. Check readiness and protection status.');
+        await finish('completed', { savedVersion: saved.version, error: '' });
+      } catch (error) {
+        const detail = this.errorMessage(error);
+        this.logger.warn(`Health generation job ${job._id} (${job.dateKey}) failed: ${detail}`);
+        await finish('failed', { error: detail.slice(0, 500) });
+      }
+    } finally { await this.runtimeLeases.release(lease); }
+  }
+
+  private async queueAutomaticDay(dateKey: string, force: boolean, reason: string, priority: number, id: string) {
+    const jobs = this.generationJobs();
+    const now = new Date();
+    const job: GenerationJob = { _id: id, dateKey, force, reason, priority, state: 'queued', attempts: 0, createdAt: now, updatedAt: now, nextRunAt: now };
+    await jobs.updateOne({ _id: id }, { $setOnInsert: job }, { upsert: true });
+    if (!force) await jobs.updateOne({ _id: id, state: 'completed' }, { $set: { state: 'queued', nextRunAt: now, updatedAt: now } });
+    await jobs.updateOne({ _id: id, state: 'failed', updatedAt: { $lte: new Date(+now - 3600_000) } }, { $set: { state: 'queued', nextRunAt: now, updatedAt: now } });
+  }
+
+  @Cron('0 */5 * * * *', { timeZone: TIMEZONE })
   async repairCoverageCron() {
     try {
-      const setup = await this.getWindowReadiness();
-      if (!setup.readiness.planReady) return;
-      await this.ensureRollingWindow({
-        aheadDays: DEFAULT_AHEAD_DAYS,
-        forceRefresh: false,
-        refreshStale: false,
-        reason: 'hourly_coverage_repair',
-      });
-    } catch (error) {
-      this.logger.warn(
-        `Hourly Health coverage repair skipped: ${this.errorMessage(error)}`,
-      );
-    }
+      const window = await this.getWindow(PREFILL_AHEAD_DAYS);
+      if (!window.setup.planReady) return;
+      for (const dateKey of window.coverage.missingDateKeys) await this.queueAutomaticDay(dateKey, false, 'coverage_prefill', dateKey === this.addDays(window.coverage.today, 7) ? 3 : 1, `coverage:${dateKey}`);
+      await this.generationJobs().deleteMany({state: {$in:['completed','failed']}, updatedAt: {$lt:new Date(Date.now()-7*86400_000)}});
+      void this.processGenerationJobs().catch(error => this.logger.warn(`Health coverage dispatch: ${this.errorMessage(error)}`));
+    } catch (error) { this.logger.warn(`Health coverage repair: ${this.errorMessage(error)}`); }
   }
 
   @Cron('0 30 5 * * *', { timeZone: TIMEZONE })
   async dailyRefreshCron() {
     try {
-      const setup = await this.getWindowReadiness();
-      if (!setup.readiness.planReady) return;
-      await this.ensureRollingWindow({
-        aheadDays: DEFAULT_AHEAD_DAYS,
-        forceRefresh: false,
-        refreshStale: false,
-        refreshAdaptive: true,
-        reason: 'daily_health_roll',
-      });
-    } catch (error) {
-      this.logger.warn(
-        `Daily Health roll skipped: ${this.errorMessage(error)}`,
-      );
-    }
+      await this.repairCoverageCron();
+      const window = await this.getWindow(DEFAULT_AHEAD_DAYS);
+      if (!window.setup.planReady) return;
+      const tomorrow = this.addDays(window.coverage.today, 1);
+      const day = window.days.find(item => item.dateKey === tomorrow);
+      if (day && !day.lockedByOwner && day.status === HealthPlanStatus.PLANNED) await this.queueAutomaticDay(tomorrow, true, 'daily_health_roll', 4, `daily:${window.coverage.today}:${tomorrow}`);
+    } catch (error) { this.logger.warn(`Daily Health roll: ${this.errorMessage(error)}`); }
   }
 
   @Cron('0 0 6 * * 1', { timeZone: TIMEZONE })
@@ -2567,6 +2667,7 @@ export class HealthPlannerService {
           verbosity: 'medium',
           reasoningEffort: 'low',
           maxOutputTokens: 12000,
+          timeoutMs: 180_000,
           instructions: this.planInstructions(),
           input: JSON.stringify({
             reason,
@@ -2586,7 +2687,7 @@ export class HealthPlannerService {
           }),
         });
 
-      if (fullContext) { guardOwnedCareSteps(result.data, fullContext); repairBasicCareRoutines(result.data, fullContext); }
+      if (fullContext) { guardOwnedCareSteps(result.data, fullContext); repairBasicCareRoutines(result.data, fullContext); formatDailyCareInstructions(result.data, fullContext); }
       const specificityIssues = [
         ...this.findNutritionSpecificityIssues(result.data),
         ...this.findNutritionDiversityIssues(
@@ -2610,12 +2711,14 @@ export class HealthPlannerService {
             issueCount: specificityIssues.length,
           },
         });
+        await this.aiUsage.assertBudget(HsakaaAiUsageFeature.HEALTH_PLANNER);
         result = await this.aiService.generateStructuredResponse<AiHealthPlan>({
           name: 'hsakaa_health_rolling_plan_v26_retry',
           schema: HEALTH_PLAN_SCHEMA,
           verbosity: 'medium',
           reasoningEffort: 'low',
           maxOutputTokens: 12000,
+          timeoutMs: 180_000,
           instructions: [
             this.planInstructions(),
             'The previous plan failed Health-plan completeness validation. Correct every issue below. Keep exact food specificity, preserve calorie/macro intent, rotate meals against nutritionDiversityContext, include creatine/protein decisions, and return complete tagged skin/hair/body routines for every date. For unavailable or unsafe products use a concrete non-product recovery, sun protection or hygiene action when appropriate; never label a product [DO]. Do not count [REVIEW]/[BUY] text as completing a core routine. Select eligible basic owned products directly; never request an ingredient list as a condition of ordinary basic care.',
@@ -2638,15 +2741,12 @@ export class HealthPlannerService {
             })),
           }),
         });
-        if (fullContext) { guardOwnedCareSteps(result.data, fullContext); repairBasicCareRoutines(result.data, fullContext); }
+        if (fullContext) { guardOwnedCareSteps(result.data, fullContext); repairBasicCareRoutines(result.data, fullContext); formatDailyCareInstructions(result.data, fullContext); }
         const retryIssues = [
           ...this.findNutritionSpecificityIssues(result.data),
-          ...this.findNutritionDiversityIssues(
-            result.data,
-            nutritionDiversityContext,
-          ),
           ...this.findDailyRegimenCompletenessIssues(result.data),
         ];
+        // Diversity alone must not prevent saving an otherwise valid day.
         if (retryIssues.length) {
           throw new Error(
             `Health plan remained incomplete after retry: ${retryIssues
@@ -3183,6 +3283,7 @@ export class HealthPlannerService {
       'Avoid optional alternatives in the execution plan. Explicitly decide treatment versus recovery, wash versus no wash, and movement or rest. Say what to do and what to avoid today. Only rotate active treatments when evidence supports it; do not rotate just for variety. Keep treatment changes and purchases separate from the core routine. For intimate care, give at least one tagged [DO] hygiene step or [OWNED] exact approved configured product.', 
       'SKINCARE AM: return a complete ordered routine, not generic advice. Usually cover cleansing, an evidence-suitable treatment decision, moisturising when needed, and sunscreen as the final morning step. Vitamin C or caffeine/eye treatment may be selected when supported by the owner baseline/goals/tolerance; never force them just because they are examples.',
       'CARE PROGRESSION: assess facial skin, neck, body and scalp separately. Respect local irritation and clinician directions; do not generalize a localized rash to permanent restriction of every tolerated product. Keep irritating actives off affected skin, use a simple recovery routine when needed, and state what owner feedback is needed before gradual reintroduction. Do not start multiple actives together or increase treatment without tolerance evidence. Do not use every owned active just because it exists. Use goal-specific, optional photo comparisons and report persistent symptoms for professional review. Never infer diagnosis or attractiveness from photos.',
+      'DAYWISE CARE FORMAT: every product line must contain exact owned product, amount (e.g. pea-sized, thin even layer, or label amount when unknown), application area, technique, order and supported wait/reapplication. Do not invent pump counts, strengths or prescription doses. State explicit date-specific PM treatment focus: retinol, pigmentation, repair, reset or exfoliation as appropriate. The owner reference uses Monday/Thursday retinol, Tuesday/Wednesday repair, Friday pigmentation, Saturday moisture/reset and Sunday exfoliation as a sample weekly cadence. Use it as the preferred planning structure only where the actual owned formulation, owner-approved schedule, prior tolerance and recent reactions support it. Never force that cadence or combine retinol and salicylic acid on the same night. No automatic escalation or substitution. Follow existing owner-approved schedules and verified tolerance; localized neck irritation does not automatically cancel previously tolerated facial treatments. Missing logs are not evidence of a reaction; planned use is not proof of tolerance. If no safe active is established, select recovery and request one useful tolerance check in focus, not repeated no-action steps. Put skip/avoid decisions in improvementFocus/other, not numbered product instructions. Current owner feedback and inventory supersede stale strategy. Never copy unowned products from an older routine. A product-level completed log without reactions or explicit owner report of routine tolerance can support continuation; never require a redundant availability confirmation. An owner-reported adverse reaction takes precedence.',
       'SKINCARE PM: return the full ordered routine for that specific date. Use a deliberate weekly rotation of treatment nights versus recovery/barrier nights according to baseline, tolerance, photos and existing products. Repeat a tolerated recovery routine when appropriate; do not force active rotation or escalation. Avoid stacking irritating actives. Every step must say what to use, order, and any relevant frequency/usage note.',
       'BODY CARE: populate bodyCare every day with practical AM/PM steps such as cleansing, moisturising, exposed-body sunscreen and targeted OTC care only when supported. This is separate from intimate care.',
       'HAIRCARE: give the exact routine for that date and explicitly state wash day/non-wash day. Include product type/step order and timing. Use configured treatments if present; do not invent prescription scalp/hair medicines.',
@@ -3482,12 +3583,9 @@ export class HealthPlannerService {
   }
 
   private getIstDateKey(date = new Date()) {
-    return new Intl.DateTimeFormat('en-CA', {
-      timeZone: TIMEZONE,
-      year: 'numeric',
-      month: '2-digit',
-      day: '2-digit',
-    }).format(date);
+    const parts = new Intl.DateTimeFormat('en-CA', { timeZone: TIMEZONE, year: 'numeric', month: '2-digit', day: '2-digit' }).formatToParts(date);
+    const values = Object.fromEntries(parts.map(part => [part.type, part.value]));
+    return `${values.year}-${values.month}-${values.day}`;
   }
 
   private addDays(dateKey: string, days: number) {
@@ -3503,7 +3601,8 @@ export class HealthPlannerService {
   private assertDateKey(value: string) {
     if (
       !/^\d{4}-\d{2}-\d{2}$/.test(value) ||
-      Number.isNaN(this.dateFromKey(value).getTime())
+      Number.isNaN(this.dateFromKey(value).getTime()) ||
+      this.getIstDateKey(this.dateFromKey(value)) !== value
     )
       throw new BadRequestException('Invalid Health plan date.');
   }

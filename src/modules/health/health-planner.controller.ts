@@ -227,6 +227,15 @@ export class HealthPlannerController {
     return this.healthPlannerService.getWindow(query.aheadDays);
   }
 
+  @Post('generation-jobs/missing')
+  queueMissing() { return this.healthPlannerService.queueGeneration(); }
+
+  @Post('generation-jobs/days/:dateKey')
+  queueDay(@Param('dateKey') dateKey: string) { return this.healthPlannerService.queueGeneration(dateKey, true); }
+
+  @Get('generation-jobs/:id')
+  getGenerationJob(@Param('id') id: string) { return this.healthPlannerService.getGenerationJob(id); }
+
   @Post('ensure')
   ensure(@Body() dto: EnsureHealthPlanDto) {
     return this.healthPlannerService.ensureRollingWindow({

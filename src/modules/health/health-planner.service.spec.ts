@@ -144,25 +144,26 @@ describe('HealthPlannerService V2.6 storage/legacy safeguards', () => {
     ]);
   });
 
-  it('rolls coverage daily and refreshes future days only when adaptive inputs change', async () => {
-    const service = Object.create(
-      HealthPlannerService.prototype,
-    ) as HealthPlannerService;
-    const ensureRollingWindow = jest.fn().mockResolvedValue({});
-    Object.assign(service as unknown as Record<string, unknown>, {
-      getWindowReadiness: jest.fn().mockResolvedValue({ readiness: { planReady: true } }),
-      ensureRollingWindow,
-    });
-
+  it('queues tomorrow after the eight-day coverage repair', async () => {
+    const service = Object.create(HealthPlannerService.prototype) as any;
+    service.repairCoverageCron = jest.fn().mockResolvedValue(undefined);
+    service.getWindow = jest.fn().mockResolvedValue({setup:{planReady:true},coverage:{today:'2026-12-16'},days:[{dateKey:'2026-12-17',status:'planned'}]});
+    service.queueAutomaticDay = jest.fn().mockResolvedValue(undefined);
     await service.dailyRefreshCron();
+    expect(service.repairCoverageCron).toHaveBeenCalledTimes(1);
+    expect(service.queueAutomaticDay).toHaveBeenCalledWith('2026-12-17',true,'daily_health_roll',4,'daily:2026-12-16:2026-12-17');
+  });
 
-    expect(ensureRollingWindow).toHaveBeenCalledWith({
-      aheadDays: 7,
-      forceRefresh: false,
-      refreshStale: false,
-      refreshAdaptive: true,
-      reason: 'daily_health_roll',
-    });
+  it('prefills an eighth day and gives visible missing dates priority', async () => {
+    const service = Object.create(HealthPlannerService.prototype) as any;
+    service.getWindow = jest.fn().mockResolvedValue({setup:{planReady:true},coverage:{today:'2026-12-16',missingDateKeys:['2026-12-22','2026-12-23']}});
+    service.queueAutomaticDay = jest.fn().mockResolvedValue(undefined);
+    service.generationJobs = ()=>({deleteMany:jest.fn().mockResolvedValue(undefined)});
+    service.processGenerationJobs = jest.fn().mockResolvedValue(undefined);
+    await service.repairCoverageCron();
+    expect(service.getWindow).toHaveBeenCalledWith(8);
+    expect(service.queueAutomaticDay).toHaveBeenNthCalledWith(1,'2026-12-22',false,'coverage_prefill',1,'coverage:2026-12-22');
+    expect(service.queueAutomaticDay).toHaveBeenNthCalledWith(2,'2026-12-23',false,'coverage_prefill',3,'coverage:2026-12-23');
   });
 
   it('treats a pre-V2.6 day without movement blocks as structurally stale', () => {
@@ -519,12 +520,52 @@ describe('HealthPlannerService V2.6 storage/legacy safeguards', () => {
 
 
 describe('owner update refresh status', () => {
-  it('returns skipped generation instead of silently returning only the saved update', async () => {
+  it('persists feedback then queues only unlocked planned dates', async () => {
     const service = Object.create(HealthPlannerService.prototype) as any;
     service.ownerUpdateModel={create:jest.fn().mockResolvedValue({toObject:()=>({_id:'update'})})};
-    service.ensureRollingWindow=jest.fn().mockResolvedValue({generation:{generated:0,skipped:'another_planner_run_is_active'}});
+    service.getWindow=jest.fn().mockResolvedValue({days:[{dateKey:'2026-12-16',status:'planned'},{dateKey:'2026-12-17',status:'planned',lockedByOwner:true},{dateKey:'2026-12-18',status:'completed'}]});
+    service.queueGeneration=jest.fn().mockResolvedValue({jobId:'job'});
     const result=await service.createOwnerUpdate({domain:'skincare',update:'Use my inventory',refreshPlan:true});
-    expect(result.generation).toEqual({generated:0,skipped:'another_planner_run_is_active'});
+    expect(result.generation).toEqual({generated:0,queued:1,jobIds:['job']});
+    expect(service.queueGeneration).toHaveBeenCalledWith('2026-12-16',true);
     expect(service.ownerUpdateModel.create).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('durable generation job worker',()=>{
+  function worker(result:any, previous:any=null, saved:any=null, force=false){
+    const service=Object.create(HealthPlannerService.prototype) as any;
+    const job={_id:'job',dateKey:'2026-12-22',force,reason:'owner_ensure'};
+    const updateOne=jest.fn().mockResolvedValue({});
+    service.generationJobs=()=>({findOneAndUpdate:jest.fn().mockResolvedValue(job),updateOne});
+    service.runtimeLeases={acquire:jest.fn().mockResolvedValue({key:'worker'}),release:jest.fn().mockResolvedValue(undefined)};
+    service.getIstDateKey=(date?:Date)=>date ? (HealthPlannerService.prototype as any).getIstDateKey.call(service,date) : '2026-12-16';
+    const exec=jest.fn().mockResolvedValueOnce(previous).mockResolvedValueOnce(saved);
+    service.planModel={findOne:()=>({lean:()=>({exec})})};
+    service.ensureRollingWindow=jest.fn().mockResolvedValue(result);
+    service.logger={warn:jest.fn()};
+    return {service,updateOne};
+  }
+  it('marks completion only after confirming a persisted date', async()=>{
+    const {service,updateOne}=worker({generation:{generated:1,dateKeys:['2026-12-22']}},null,{version:1});
+    await service.processGenerationJobs();
+    expect(updateOne).toHaveBeenCalledWith(expect.objectContaining({_id:'job'}),{$set:expect.objectContaining({state:'completed',savedVersion:1})});
+    expect(service.runtimeLeases.release).toHaveBeenCalled();
+  });
+  it('requeues instead of failing on another planner lease',async()=>{
+    const {service,updateOne}=worker({generation:{generated:0,skipped:'another_planner_run_is_active'}});
+    await service.processGenerationJobs();
+    expect(updateOne).toHaveBeenCalledWith(expect.any(Object),{$set:expect.objectContaining({state:'queued',nextRunAt:expect.any(Date)})});
+  });
+  it('does not report a successful regeneration if version is unchanged',async()=>{
+    const {service,updateOne}=worker({generation:{generated:0}}, {version:2,status:'planned'}, {version:2}, true);
+    await service.processGenerationJobs();
+    expect(updateOne).toHaveBeenCalledWith(expect.any(Object),{$set:expect.objectContaining({state:'failed'})});
+  });
+  it('does not overwrite an owner-locked date',async()=>{
+    const {service,updateOne}=worker({}, {version:2,status:'planned',lockedByOwner:true}, null, true);
+    await service.processGenerationJobs();
+    expect(service.ensureRollingWindow).not.toHaveBeenCalled();
+    expect(updateOne).toHaveBeenCalledWith(expect.any(Object),{$set:expect.objectContaining({state:'failed'})});
   });
 });
