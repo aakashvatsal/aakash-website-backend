@@ -1,4 +1,4 @@
-import { adaptiveContextHash, buildAdaptiveRequests, compactPlanningContext, formatDailyCareInstructions, carePlanningCatalog, guardOwnedCareSteps, repairBasicCareRoutines, guardCarePurchaseRecommendations, hasGymGoal, inventoryForPlanning, shouldRefreshAdaptiveDay } from './health-adaptive-care';
+import { applySkinTreatmentRotation, skinTreatmentReadiness, adaptiveContextHash, buildAdaptiveRequests, compactPlanningContext, formatDailyCareInstructions, carePlanningCatalog, guardOwnedCareSteps, repairBasicCareRoutines, guardCarePurchaseRecommendations, hasGymGoal, inventoryForPlanning, shouldRefreshAdaptiveDay } from './health-adaptive-care';
 const now = new Date('2026-12-13T00:00:00Z');
 const owned = { _id: 'one', name: 'Gentle Face Cleanser', category: 'skincare', status: 'in_use', ingredients: ['known label ingredient'] };
 const setup = { baseline: { onboardingCompleted: true }, goals: [], photos: [], sourceReports: [], products: { products: [] } };
@@ -113,13 +113,15 @@ describe('real owned basic care products without INCI lists', () => {
     ['Minimalist Retinol 0.3%','skincare'], ['Scalp Pro Shampoo','haircare'],
   ].map(([name,category],i)=>({name,category,status:'in_use',_id:String(i),ingredients:[]}));
   const context = {productInventory:{products:inventoryForPlanning({products},now)}};
-  it('keeps all eight recognizable basic products executable and uncertain treatments review-only',()=>{
+  it('keeps basic care executable, recognizes exact treatment labels, and requires treatment readiness',()=>{
     const catalog = carePlanningCatalog(context);
-    expect(catalog.map(p=>p.eligibleForLabelDirectedRoutine)).toEqual([true,true,true,true,true,true,true,true,false,false]);
-    const day = {skincare:{morning:products.slice(0,3).map(p=>`[OWNED] ${p.name} - follow label on unaffected skin`),evening:['[OWNED] Minimalist Retinol 0.3% - apply']},bodyCare:{morning:products.slice(3,7).map(p=>`[OWNED] ${p.name} - use as directed`)},haircare:{routine:['[OWNED] Sebamed Shampoo - wash','[OWNED] Scalp Pro Shampoo - wash']}};
+    expect(catalog.map(p=>p.eligibleForLabelDirectedRoutine)).toEqual([true,true,true,true,true,true,true,true,true,false]);
+    const day = {dateKey:'2026-12-14',skincare:{morning:products.slice(0,3).map(p=>`[OWNED] ${p.name} - follow label on unaffected skin`),evening:['[OWNED] Minimalist Retinol 0.3% - apply']},bodyCare:{morning:products.slice(3,7).map(p=>`[OWNED] ${p.name} - use as directed`)},haircare:{routine:['[OWNED] Sebamed Shampoo - wash','[OWNED] Scalp Pro Shampoo - wash']}};
     guardOwnedCareSteps({days:[day]},context,now);
     expect([...day.skincare.morning,...day.bodyCare.morning,day.haircare.routine[0]].every(step=>step.startsWith('[OWNED]'))).toBe(true);
-    expect(day.skincare.evening[0]).toMatch(/^\[REVIEW\]/);
+    expect(day.skincare.evening[0]).toMatch(/^\[OWNED\]/);
+    applySkinTreatmentRotation({days:[day]},context);
+    expect(day.skincare.evening).toHaveLength(0);
     expect(day.haircare.routine[1]).toMatch(/^\[REVIEW\]/);
   });
   it('still rejects expired/reaction-flagged basic care and accepts a saved separate brand and product name',()=>{
@@ -179,11 +181,83 @@ describe('concrete care routine presentation',()=>{
 
 describe('verified active labels',()=>{
   it('uses exact label evidence to resolve missing ingredients without overriding a reaction',()=>{
-    const product={...owned,name:'Minimalist Vitamin C 10%',brand:'Minimalist',ingredients:[]};
+    const product={...owned,name:'Example Vitamin C 10%',brand:'Example',ingredients:[]};
     const fact={key:JSON.stringify([product.name,product.brand,'']),match:'exact',labelSummary:'Vitamin C 10% serum. Manufacturer directions.',sources:['https://example.com/official-label']};
     const ctx={productInventory:{products:inventoryForPlanning({products:[product]},now)},careProductResearch:[fact]};
     expect(carePlanningCatalog(ctx)[0].eligibleForLabelDirectedRoutine).toBe(true);
     expect(carePlanningCatalog({...ctx,careProductResearch:[{...fact,match:'ambiguous'}]})[0].eligibleForLabelDirectedRoutine).toBe(false);
     expect(carePlanningCatalog({...ctx,productInventory:{products:inventoryForPlanning({products:[{...product,sideEffectsObserved:['burning']}]},now)}})[0].eligibleForLabelDirectedRoutine).toBe(false);
   });
+});
+
+
+describe('day-specific treatment readiness and PDF rotation',()=>{
+  const products=['CeraVe Face Wash','Neutrogena Hydro Boost Gel','Minimalist Light Fluid SPF 50','Minimalist Vitamin C 10%','Minimalist Retinol 0.3%','Minimalist Niacinamide 10%','Minimalist Salicylic Acid 2%'].map(name=>({...owned,name,ingredients:[]}));
+  const inventory=inventoryForPlanning({products},now);
+  const baseline={productInventory:{products:inventory},today:'2026-12-14'};
+  const tolerated='Skin routine status: face calm; tolerated: Minimalist Vitamin C 10%, Minimalist Retinol 0.3%, Minimalist Niacinamide 10%, Minimalist Salicylic Acid 2%; untested: ; paused: ; stable: 4+ weeks';
+  const ctx={...baseline,recentOwnerUpdates:[{domain:'skincare',update:tolerated}]};
+  const day=(dateKey:string)=>({dateKey,skincare:{morning:['[OWNED] CeraVe Face Wash - cleanse','[OWNED] Neutrogena Hydro Boost Gel - moisturise','[OWNED] Minimalist Light Fluid SPF 50 - sunscreen'],evening:['[OWNED] CeraVe Face Wash - cleanse','[OWNED] Neutrogena Hydro Boost Gel - moisturise'],improvementFocus:'Recovery rather than exfoliation: tolerance is not established.',other:[] as string[]}});
+  it('fills distinct Monday, Tuesday, Thursday, Saturday and Sunday treatments, preserving order',()=>{
+    const days=['2026-12-14','2026-12-15','2026-12-17','2026-12-19','2026-12-20'].map(day);
+    expect(applySkinTreatmentRotation({days},ctx)).toBe(5);
+    expect(days[0].skincare.evening[1]).toContain('Retinol 0.3%');
+    expect(days[1].skincare.evening[1]).toContain('Niacinamide 10%');
+    expect(days[2].skincare.evening[1]).toContain('Retinol 0.3%');
+    expect(days[3].skincare.evening).toHaveLength(2);
+    expect(days[4].skincare.evening[1]).toContain('Salicylic Acid 2%');
+    expect(days[1].skincare.morning[1]).toContain('Vitamin C 10%');
+    expect(days[1].skincare.morning[3]).toContain('SPF 50');
+    expect(applySkinTreatmentRotation({days},ctx)).toBe(0);
+  });
+  it('never equates ownership or a planned/skipped application with actual tolerance',()=>{
+    const d=day('2026-12-14');
+    applySkinTreatmentRotation({days:[d]},{...baseline,recentCareLogs:{skincare:[{routineItems:[{productName:'Minimalist Retinol 0.3%',applicationAreas:['face'],status:'skipped',reactions:['none']}]}]}});
+    expect(d.skincare.evening).toHaveLength(2);
+    expect(d.skincare.other.join(' ')).toContain('no confirmed facial tolerance');
+  });
+  it('accepts a recorded facial applied log with explicit no-reaction outcome',()=>{
+    const d=day('2026-12-14');
+    applySkinTreatmentRotation({days:[d]},{...baseline,recentCareLogs:{skincare:[{routineItems:[{productName:'Minimalist Retinol 0.3%',applicationAreas:['face'],status:'applied',reactions:['none']}]}]}});
+    expect(d.skincare.evening[1]).toContain('Retinol 0.3%');
+  });
+  it('a reaction or unavailable product overrides previous tolerance and removes a saved active',()=>{
+    const d=day('2026-12-14');applySkinTreatmentRotation({days:[d]},ctx);
+    const unavailable=inventoryForPlanning({products:products.map(p=>p.name.includes('Retinol')?{...p,sideEffectsObserved:['burning']}:p)},now);
+    applySkinTreatmentRotation({days:[d]},{...ctx,productInventory:{products:unavailable}});
+    expect(d.skincare.evening).toHaveLength(2);
+    const e=day('2026-12-14');applySkinTreatmentRotation({days:[e]},{...ctx,recentCareLogs:{skincare:[{routineItems:[{productName:'Minimalist Retinol 0.3%',applicationAreas:['face'],status:'applied',reactions:['burning']}]}]}});
+    expect(e.skincare.evening).toHaveLength(2);
+  });
+  it('separates an explicitly untested serum from actual face treatment',()=>{
+    const d=day('2026-12-15');const newCtx={...baseline,recentOwnerUpdates:[{domain:'skincare',update:'Skin routine status: face calm; tolerated: ; untested: Minimalist Niacinamide 10%; paused: ; stable: '}]};
+    applySkinTreatmentRotation({days:[d]},newCtx);
+    expect(d.skincare.evening.filter(x=>x.startsWith('[OWNED]'))).toHaveLength(2);
+    expect(d.skincare.evening[2]).toContain('Small-area tolerance test');
+    expect(applySkinTreatmentRotation({days:[d]},newCtx)).toBe(0);
+  });
+  it('does not schedule ambiguous strengths or treat a neck-only update as facial intolerance',()=>{
+    const d=day('2026-12-20');const unknown=inventoryForPlanning({products:[...products.filter(p=>!p.name.includes('Salicylic')), {...owned,name:'Minimalist Salicylic Acid',ingredients:[]}]},now);
+    applySkinTreatmentRotation({days:[d]},{...ctx,productInventory:{products:unknown}});
+    expect(d.skincare.evening).toHaveLength(2);
+    const e=day('2026-12-14');applySkinTreatmentRotation({days:[e]},{...ctx,recentOwnerUpdates:[{domain:'skincare',update:'Neck rash still improving.'},...ctx.recentOwnerUpdates]});
+    expect(e.skincare.evening[1]).toContain('Retinol 0.3%');
+  });
+  it('counts actual applications and future reservations in a rolling frequency cap, not past planned-only dates',()=>{
+    const d=day('2026-12-17');
+    const actual={...ctx,today:'2026-12-17',recentCareLogs:{skincare:['2026-12-12','2026-12-14'].map(date=>({date,routineItems:[{productName:'Minimalist Retinol 0.3%',applicationAreas:['face'],status:'applied',reactions:['none']}]}))}};
+    applySkinTreatmentRotation({days:[d]},actual);
+    expect(d.skincare.evening).toHaveLength(2);
+    const e=day('2026-12-17');const prior=['2026-12-12','2026-12-14'].map(date=>({...day(date),status:'planned'}));
+    for(const x of prior)x.skincare.evening.splice(1,0,'[OWNED] Minimalist Retinol 0.3% - thin layer');
+    applySkinTreatmentRotation({days:[e]},{...ctx,today:'2026-12-17',precedingPlanDays:prior});
+    expect(e.skincare.evening[1]).toContain('Retinol 0.3%');
+  });
+  it('replaces vague facial basic amounts with explicit practical guidance and remains idempotent',()=>{
+    const d=day('2026-12-14');d.skincare.morning=['[OWNED] CeraVe Face Wash - use a label amount to cleanse.','[OWNED] Neutrogena Hydro Boost Gel - apply a thin layer.','[OWNED] Minimalist Light Fluid SPF 50 - apply a generous even layer.'];
+    formatDailyCareInstructions({days:[d]},ctx);
+    expect(d.skincare.morning[0]).toContain('coin-sized');expect(d.skincare.morning[1]).toContain('pea-sized');expect(d.skincare.morning[2]).toContain('two finger lengths');
+    expect(formatDailyCareInstructions({days:[d]},ctx)).toBe(0);
+  });
+
 });

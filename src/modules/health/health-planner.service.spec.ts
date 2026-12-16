@@ -3,6 +3,8 @@ import {
   HEALTH_STRATEGY_SCHEMA,
   HealthPlannerService,
   isCurrentHealthPlanDayShape,
+  scopedHealthPatch,
+  healthRegenerationFields,
 } from './health-planner.service';
 import {
   HEALTH_PHOTO_ANALYSIS_SCHEMA,
@@ -527,7 +529,7 @@ describe('owner update refresh status', () => {
     service.queueGeneration=jest.fn().mockResolvedValue({jobId:'job'});
     const result=await service.createOwnerUpdate({domain:'skincare',update:'Use my inventory',refreshPlan:true});
     expect(result.generation).toEqual({generated:0,queued:1,jobIds:['job']});
-    expect(service.queueGeneration).toHaveBeenCalledWith('2026-12-16',true);
+    expect(service.queueGeneration).toHaveBeenCalledWith('2026-12-16',true,'skincare');
     expect(service.ownerUpdateModel.create).toHaveBeenCalledTimes(1);
   });
 });
@@ -567,5 +569,62 @@ describe('durable generation job worker',()=>{
     await service.processGenerationJobs();
     expect(service.ensureRollingWindow).not.toHaveBeenCalled();
     expect(updateOne).toHaveBeenCalledWith(expect.any(Object),{$set:expect.objectContaining({state:'failed'})});
+  });
+});
+
+
+describe('scoped regeneration',()=>{
+  it('allows only skincare and body care writes on the skincare page',()=>{
+    expect(scopedHealthPatch('skincare',{skincare:{morning:['new']},bodyCare:{morning:['new']},nutrition:{meals:[]},training:{title:'unwanted'},dateKey:'other',lockedByOwner:false})).toEqual({skincare:{morning:['new']},bodyCare:{morning:['new']}});
+  });
+  it('keeps domain fields disjoint, including supplements and nutrition',()=>{
+    const fields=['gym','diet','supplements','meditation','skincare','haircare','intimate_care','sleep_recovery'].flatMap(scope=>[...healthRegenerationFields(scope)]);
+    expect(new Set(fields).size).toBe(fields.length);
+    expect(scopedHealthPatch('haircare',{haircare:{routine:['new']},skincare:{morning:['unwanted']}})).toEqual({haircare:{routine:['new']}});
+    expect(()=>healthRegenerationFields('constructor')).toThrow();
+    expect(()=>scopedHealthPatch('gym',{training:{}})).toThrow('Missing generated Health field');
+  });
+  it('requests only meditation fields and does not copy unrelated AI output into the save patch',async()=>{
+    const service=Object.create(HealthPlannerService.prototype) as any;
+    service.planInstructions=()=> 'Full plan instructions';
+    service.aiUsage={assertBudget:jest.fn(),record:jest.fn(),isBudgetExceeded:()=>false};
+    const meditation={type:'breathing',durationMinutes:10,when:'evening',intention:'rest'};
+    service.aiService={generateStructuredResponse:jest.fn().mockResolvedValue({data:{days:[{dateKey:'2026-12-16',meditation,training:{title:'not requested'}}]}})};
+    const result=await service.generateScopedPatch('meditation','2026-12-16',{training:{title:'original'}},{}, {}, [],'test');
+    expect(result).toEqual({meditation});
+    const request=service.aiService.generateStructuredResponse.mock.calls[0][0];
+    expect(request.schema.properties.days.items.required).toEqual(['dateKey','meditation']);
+    assertStrictObjectSchemas(request.schema);
+  });
+  it('supplement refresh uses configured schedule without calling AI',async()=>{
+    const service=Object.create(HealthPlannerService.prototype) as any;
+    service.configuredSupplementSummary=jest.fn().mockReturnValue(['configured dose']);
+    expect(await service.generateScopedPatch('supplements','2026-12-16',{}, {configuredSupplements:[{name:'configured'}]}, {}, [],'test')).toEqual({supplementSchedule:['configured dose']});
+  });
+});
+
+
+describe('scoped persistence',()=>{
+  it('updates only allowed module fields and uses version and lock checks in MongoDB',async()=>{
+    const service=Object.create(HealthPlannerService.prototype) as any;
+    const original={dateKey:'2026-12-16',version:3,status:'planned',training:{title:'existing training'},nutrition:{meals:['existing meal']},meditation:{type:'old'}};
+    const window={coverage:{today:'2026-12-16'},days:[original]};
+    service.getWindowReadiness=jest.fn().mockResolvedValue({readiness:{planReady:true},strategy:{}});
+    service.getWindow=jest.fn().mockResolvedValue(window);
+    service.getIstDateKey=(date?:Date)=>date ? (HealthPlannerService.prototype as any).getIstDateKey.call(service,date) : '2026-12-16';
+    service.runtimeLeases={acquire:jest.fn().mockResolvedValue({}),release:jest.fn()};
+    const next={type:'breathing',durationMinutes:5,when:'evening',intention:'reset'};
+    const findOneAndUpdate=jest.fn().mockReturnValue({exec:jest.fn().mockResolvedValue({...original,meditation:next,version:4})});
+    service.planModel={find:()=>({sort:()=>({lean:()=>({exec:async()=>[original]})})}),findOneAndUpdate};
+    service.buildPlanningContext=jest.fn().mockResolvedValue({previousPlanDays:[]});
+    service.enrichOwnedCareLabels=jest.fn();
+    service.generateScopedPatch=jest.fn().mockResolvedValue({meditation:next});
+    service.generatePlanDayBatches=jest.fn();
+    service.healthProgressService={syncPlanTasksForDates:jest.fn().mockResolvedValue(undefined)};
+    service.logger={error:jest.fn(),warn:jest.fn()};
+    const result=await service.ensureRollingWindow({aheadDays:7,onlyDateKey:'2026-12-16',forceRefresh:true,scope:'meditation',reason:'test'});
+    expect(result.generation.generated).toBe(1);
+    expect(service.generatePlanDayBatches).not.toHaveBeenCalled();
+    expect(findOneAndUpdate).toHaveBeenCalledWith({dateKey:original.dateKey,isActive:true,status:'planned',lockedByOwner:{$ne:true},version:3},{$set:{meditation:next,generationReason:'test',generatedAt:expect.any(Date)},$inc:{version:1}},{new:true,runValidators:true});
   });
 });

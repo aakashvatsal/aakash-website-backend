@@ -233,6 +233,9 @@ export class HealthPlannerController {
   @Post('generation-jobs/days/:dateKey')
   queueDay(@Param('dateKey') dateKey: string) { return this.healthPlannerService.queueGeneration(dateKey, true); }
 
+  @Post('generation-jobs/days/:dateKey/scope/:scope')
+  queueScopedDay(@Param('dateKey') dateKey: string, @Param('scope') scope: string) { return this.healthPlannerService.queueGeneration(dateKey, true, scope); }
+
   @Get('generation-jobs/:id')
   getGenerationJob(@Param('id') id: string) { return this.healthPlannerService.getGenerationJob(id); }
 
@@ -376,6 +379,11 @@ export class HealthPlannerController {
   @Post('repair-care')
   repairCare() {
     return this.healthPlannerService.repairSavedCareWindow();
+  }
+
+  @Post('repair-care/:scope')
+  repairScopedCare(@Param('scope') scope: string) {
+    return this.healthPlannerService.repairSavedCareWindow(scope);
   }
 
   @Post('days/:dateKey/regenerate')

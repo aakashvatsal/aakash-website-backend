@@ -42,8 +42,8 @@ function stable(v: any): any {
   return v;
 }
 export function adaptiveContextHash(context: Row): string {
-  const fields = ['baseline','goals','governance','productInventory','configuredSupplements','skincareProducts','haircareProducts','intimateCareProducts','uploadedHealthReportEvidence','recentPhotoAnalyses','recentOwnerUpdates'];
-  return createHash('sha256').update(JSON.stringify(stable({ revision: 'owned-care-routines-v5', ...Object.fromEntries(fields.map(k => [k,context[k]])) }))).digest('hex');
+  const fields = ['baseline','goals','governance','productInventory','configuredSupplements','skincareProducts','haircareProducts','intimateCareProducts','uploadedHealthReportEvidence','recentPhotoAnalyses','recentOwnerUpdates','latestSkinRoutineStatus'];
+  return createHash('sha256').update(JSON.stringify(stable({ revision: 'owned-care-routines-v6-treatment-rotation', ...Object.fromEntries(fields.map(k => [k,context[k]])) }))).digest('hex');
 }
 // Allocate space before serializing. Never cut an arbitrary JSON string mid-token.
 // Preserve the clinical/owner and inventory sections ahead of historical detail.
@@ -174,6 +174,22 @@ const aliasesFor = (p: Row): string[] => [...new Set([
   normalizeCare([p.name,p.variant].filter(Boolean).join(' ')),
   normalizeCare([p.brand,p.name,p.variant].filter(Boolean).join(' ')),
 ].filter(n=>n.length>=3))];
+// Manufacturer directions for the exact named Minimalist face-serum strengths.
+// This is identity/direction evidence, never a claim of personal tolerance.
+const referenceTreatments = [
+  {role:'vitamin_c', name:'vitamin c 10', source:'https://beminimalist.co/products/vitamin-c-ethyl-ascorbic-acid-10-acetyl-glucosamine-1', instruction:'Apply 2–3 drops to clean, unaffected facial skin. Spread evenly, let absorb, then moisturise; avoid eyes and irritated skin.'},
+  {role:'niacinamide', name:'niacinamide 10', source:'https://beminimalist.co/products/niacinamide-10-with-matmarine', instruction:'Apply 2–3 drops to cleansed, unaffected facial skin. Let absorb before moisturiser; avoid irritated skin.'},
+  {role:'retinol', name:'retinol 0 3', source:'https://beminimalist.co/products/retinol-0-3-q10', instruction:'Apply a thin layer to dry, cleansed, unaffected facial skin at night, following the bottle amount. Avoid eyes, lips and irritated areas; follow with moisturiser.'},
+  {role:'salicylic_acid', name:'salicylic acid 2', source:'https://beminimalist.co/products/salicylic-acid-2', instruction:'Apply 2–3 drops to cleansed, unaffected facial skin. Let absorb fully before moisturiser; avoid irritated skin.'},
+] as const;
+function referenceTreatment(p: Row) {
+  if (p.category !== 'skincare' || !/\bminimalist\b/.test(normalizeCare([p.brand,p.name].map(text).join(' ')))) return undefined;
+  const name=normalizeCare(p.name).replace(/^minimalist /,'').replace(/ (?:face )?serum$/,'');
+  const variant=normalizeCare(p.variant);
+  // Do not substitute a different formulation or strength. Size-only variants are fine.
+  if (variant && !/^\d+ (?:ml|g)$/.test(variant) && !/^\d+(?:ml|g)$/.test(variant)) return undefined;
+  return referenceTreatments.find(r=>r.name===name);
+}
 export function carePlanningCatalog(context: Row): Row[] {
   const facts = rows(context.careProductResearch);
   return rows(record(context.productInventory).products).filter(p=>careCategories.has(p.category)).map(p=>{
@@ -184,9 +200,10 @@ export function carePlanningCatalog(context: Row): Row[] {
     const strength = identity.match(/\d+(?:\.\d+)?\s*%/)?.[0];
     // Only a cosmetic product whose named active and concentration agree with the verified label.
     // This resolves missing ingredients, not reaction history, treatment readiness or prescription status.
+    const reference = referenceTreatment(p);
     const verifiedCosmetic = Boolean(p.category==='skincare' && active && strength && fact && normalizeCare(fact.labelSummary).includes(normalizeCare(active)) && String(fact.labelSummary).replace(/\s+/g,'').includes(strength.replace(/\s+/g,'')));
-    return {...p, exactNames: aliasesFor(p), basicCare: isBasicCareProduct(p), verifiedLabel: fact ? {summary:fact.labelSummary,sources:fact.sources} : undefined,
-      eligibleForLabelDirectedRoutine: p.routineEligible === true && (isBasicCareProduct(p) || hasIngredients(p) || verifiedCosmetic)};
+    return {...p, exactNames: aliasesFor(p), basicCare: isBasicCareProduct(p), verifiedLabel: fact ? {summary:fact.labelSummary,sources:fact.sources} : reference ? {summary:reference.instruction,sources:[reference.source]} : undefined,
+      eligibleForLabelDirectedRoutine: p.routineEligible === true && (isBasicCareProduct(p) || hasIngredients(p) || verifiedCosmetic || Boolean(reference))};
   });
 }
 export function ownedCareCandidates(inventory: Row[], domain: string, proposed: string): Row[] {
@@ -353,10 +370,13 @@ export function formatDailyCareInstructions(plan: {days: unknown[]}, context: Ro
           const identity = normalizeCare(name);
           const p = catalog.find(p=>p.routineEligible && p.eligibleForLabelDirectedRoutine && aliasesFor(p).includes(identity));
           // Existing quantified instructions and verified label directions take precedence.
-          if (!p || !p.basicCare || /\b(?:\d+(?:[.–-]\d+)?\s*(?:pumps?|drops?|ml|grams?|seconds?|minutes?|finger lengths?)|pea.sized|coin.sized|thin[ ,]+(?:even )?layer|label(?:led|.directed)? amount|small amount|thin[ ,]+(?:even )?layer|even layer|enough to)\b/i.test(instructions)) return [step];
+          if (!p || !p.basicCare) return [step];
           const role = careRole([p.name,p.variant,p.subCategory].map(text).join(' '), domain);
+          const quantified=/\b(?:\d+(?:[.–-]\d+)?\s*(?:pumps?|drops?|ml|grams?|finger lengths?)|pea.sized|coin.sized|two finger lengths)\b/i.test(instructions);
+          const generic=/\b(?:thin[ ,]+(?:even )?layer|label(?:led|.directed)? amount|small amount|even layer|enough to)\b/i.test(instructions);
+          if(quantified || (domain!=='skincare'&&generic) || !['face_cleanser','moisturizer','sunscreen'].includes(role??'')&&generic)return [step];
           const amount = role==='face_cleanser' ? 'Use a small coin-sized amount; follow the label.' : role==='body_cleanser' || role==='shampoo' ? 'Use a small amount (follow the product label) on wet skin or scalp.' : role==='moisturizer' ? (domain==='skincare' ? 'Start with a pea-sized amount for the face, spread in a thin, even layer.' : 'Use a thin, even layer.') : role==='sunscreen' ? (domain==='skincare' ? 'Use approximately two finger lengths for face and ears; adjust for exposed unaffected skin and follow the label.' : 'Use a generous, even layer per the label.') : role==='underarm' ? 'Use the label-directed amount on dry skin.' : role==='conditioner' ? 'Use the label-directed amount on hair lengths.' : '';
-          return [amount ? `[OWNED] ${name} - ${amount} ${instructions}` : step];
+          return [amount ? `[OWNED] ${name} - ${amount} ${domain==='skincare'?instructions.replace(/^use (?:a |the )?label(?:led|.directed)? amount (?:on |to )?/i,''):instructions}` : step];
         });
         if (decision.length) {
           const note = `[NOTE] ${field==='morning'?'Morning':'Evening'} treatment: ${decision.join(' ')}`;
@@ -368,4 +388,144 @@ export function formatDailyCareInstructions(plan: {days: unknown[]}, context: Ro
     }
   }
   return changes;
+}
+
+// The weekly reference is a treatment policy, not a reason to invent tolerance.
+// An explicit owner report persists across days; an actual reaction always wins.
+// The parser accepts only affirmative, structured owner reports, never AI plan text.
+const skinConcern = /\b(?:burning|stinging|peeling|irritation|redness|swelling|rash|allerg\w*|reaction)\b/i;
+const skinRestriction = /\b(?:do not use|stop using|avoid using|hold|pause|discontinue|contraindicat\w*|prescri\w*|allerg\w*)\b/i;
+const faceConcern = /\b(?:facial|face|cheek|forehead|chin)\b/i;
+const labelForTreatment = (p: Row) => [text(p.brand) && !normalizeCare(p.name).includes(normalizeCare(p.brand)) ? text(p.brand):'',text(p.name),text(p.variant)].filter(Boolean).join(' ');
+const exactTreatmentMatch = (p: Row, name: unknown) => aliasesFor(p).includes(normalizeCare(name));
+const activeRole = (p: Row) => {
+  const name=normalizeCare([p.name,p.variant].map(text).join(' '));
+  if (/\b(?:body|underarm|cleanser|wash|sunscreen|spf|lotion)\b/.test(name)) return undefined;
+  return careRole(name,'skincare');
+};
+function skinStatus(context: Row) {
+  const reports=rows(context.recentOwnerUpdates).filter(u=>!u.domain || u.domain==='skincare' || u.domain==='general' || u.domain==='health');
+  const persisted=record(context.latestSkinRoutineStatus);
+  if(text(persisted.update)&&!reports.some(u=>u.update===persisted.update))reports.push(persisted);
+  const latest=reports.find(u=>/^Skin routine status:/i.test(text(u.update)));
+  const line=text(latest?.update);
+  const state=line.match(/^Skin routine status:\s*face (calm|irritated)\s*;/i)?.[1]?.toLowerCase();
+  const fields=Object.fromEntries(line.split(';').slice(1).map(part=>{const i=part.indexOf(':');return i<0?['','']:[part.slice(0,i).trim().toLowerCase(),part.slice(i+1).trim()];}));
+  const list=(name:string)=>text(fields[name]).split(',').map(x=>x.trim()).filter(Boolean);
+  return {state,tolerated:list('tolerated'),paused:list('paused'),untested:list('untested'),stableWeeks:/^4\+ weeks$/i.test(text(fields.stable)),reports};
+}
+export function skinTreatmentReadiness(context: Row) {
+  const status=skinStatus(context);
+  const logs=rows(record(context.recentCareLogs).skincare);
+  const facialLogs=logs.flatMap(log=>rows(log.routineItems).filter(i=>Array.isArray(i.applicationAreas)&&i.applicationAreas.includes('face')));
+  // A structured facial observation or newer explicit facial reaction is distinct from a neck-only concern.
+  const newerReports=status.reports.slice(0,Math.max(0,status.reports.findIndex(u=>/^Skin routine status:/i.test(text(u.update)))));
+  const explicitFacialConcern=(u:Row)=>faceConcern.test(text(u.update))&&skinConcern.test(text(u.update))&&!/\b(?:no|without) (?:facial )?(?:irritation|redness|burning|rash|reaction)\b/i.test(text(u.update));
+  const observedHold=logs.some(log=>['redness','dryness','itching','irritation'].some(k=>['moderate','severe'].includes(text(record(log.observation)[k]))));
+  const facialHold=status.state==='irritated'||observedHold||(status.state==='calm'?newerReports:status.reports).some(explicitFacialConcern)||facialLogs.some(i=>(Array.isArray(i.reactions)&&i.reactions.some((r:unknown)=>text(r)!=='none'&&Boolean(text(r)))) || Number(i.reactionSeverity)>0);
+  const candidates=carePlanningCatalog(context).filter(p=>p.category==='skincare' && ['vitamin_c','niacinamide','retinol','salicylic_acid','azelaic_acid'].includes(activeRole(p)??''));
+  return candidates.map(p=>{
+    const role=activeRole(p)!;
+    const configured=rows(context.skincareProducts).filter(c=>aliasesFor(c).some(n=>aliasesFor(p).includes(n)));
+    const matching=facialLogs.filter(i=>exactTreatmentMatch(p,i.productName));
+    const blocked=!p.routineEligible || facialHold || configured.some(c=>c.medicallyPrescribed===true||c.isArchived===true||c.isActive===false||(c.expiresAt&&+new Date(c.expiresAt)<=Date.now())||(c.patchTestRequired===true&&c.patchTestCompleted!==true)) || status.paused.some(n=>exactTreatmentMatch(p,n)) || status.reports.some(u=>!/^Skin routine status:/i.test(text(u.update))&&skinRestriction.test(text(u.update))&&aliasesFor(p).some(n=>(` ${normalizeCare(u.update)} `).includes(` ${n} `))) || matching.some(i=>Array.isArray(i.reactions)&&i.reactions.some((r:unknown)=>Boolean(text(r))&&text(r)!=='none'));
+    const logged=matching.some(i=>i.status==='applied'&&Array.isArray(i.reactions)&&i.reactions.includes('none')&&!(Number(i.reactionSeverity)>0));
+    const reported=status.state==='calm'&&status.tolerated.some(n=>exactTreatmentMatch(p,n));
+    const explicitlyUntested=status.untested.some(n=>exactTreatmentMatch(p,n));
+    const reference=referenceTreatment(p);
+    return {name:labelForTreatment(p),role,state:blocked?'paused':!p.eligibleForLabelDirectedRoutine?'unverified_label':explicitlyUntested?'untested':(logged||reported)?'tolerated':'unknown',reference,configuredSchedules:configured.map(c=>record(c.schedule)),stableWeeks:status.stableWeeks,faceState:status.state};
+  });
+}
+// Fill the reference rotation only for a positively established, eligible cosmetic
+// treatment with known directions. Do not overrule specific clinical restrictions.
+// Other health modules, locked days (service-level guard) and safety notes are untouched.
+export function applySkinTreatmentRotation(plan:{days:unknown[]},context:Row):number {
+  const ready=skinTreatmentReadiness(context);
+  const status=skinStatus(context);
+  const testCandidate=status.state==='calm'&&!ready.some(p=>p.state==='tolerated')?ready.find(p=>p.role==='niacinamide'&&p.state==='untested'&&p.reference):undefined;
+  let changed=0;
+  for(const raw of plan.days){
+    const day=record(raw), routine=record(day.skincare);
+    if(!Array.isArray(routine.morning)||!Array.isArray(routine.evening)||!/^\d{4}-\d{2}-\d{2}$/.test(text(day.dateKey)))continue;
+    const before=JSON.stringify(routine);
+    const weekday=new Date(`${day.dateKey}T12:00:00Z`).getUTCDay();
+    const pmRole=['salicylic_acid','retinol','niacinamide','niacinamide','retinol','niacinamide','reset'][weekday];
+    const dateKey=text(day.dateKey);
+    const dateFrom=(value:unknown)=>{const d=new Date(value as string);return Number.isFinite(+d)?d.toISOString().slice(0,10):'';};
+    const earlier=new Date(`${dateKey}T12:00:00Z`); earlier.setUTCDate(earlier.getUTCDate()-6);const from=earlier.toISOString().slice(0,10);
+    const select=(role:string)=>ready.find(p=>{
+      if(p.role!==role||p.state!=='tolerated'||!p.reference)return false;
+      if(p.configuredSchedules.some(s=>Array.isArray(s.daysOfWeek)&&s.daysOfWeek.length&&!s.daysOfWeek.includes(weekday)))return false;
+      if(p.configuredSchedules.some(s=>(s.startDate&&dateFrom(s.startDate)>dateKey)||(s.endDate&&dateFrom(s.endDate)<dateKey)||s.frequency==='as_needed'))return false;
+      const max=role==='retinol'?2:role==='salicylic_acid'?1:role==='vitamin_c'?3:3;
+      const uses=new Set<string>();
+      for(const log of rows(record(context.recentCareLogs).skincare)){
+        const d=dateFrom(log.date); if(d<from||d>dateKey)continue;
+        if(rows(log.routineItems).some(i=>i.status==='applied'&&normalizeCare(i.productName)===normalizeCare(p.name)&&Array.isArray(i.applicationAreas)&&i.applicationAreas.includes('face')))uses.add(d);
+      }
+      for(const prior of rows(context.precedingPlanDays)){
+        const d=text(prior.dateKey);if(d<from||d>=dateKey||d<text(context.today)||prior.status==='skipped')continue;
+        const skin=record(prior.skincare);if([...((Array.isArray(skin.morning)?skin.morning:[]) as string[]),...((Array.isArray(skin.evening)?skin.evening:[]) as string[])].some(step=>/^\[OWNED\]/i.test(step)&&normalizeCare(step.replace(/^\[OWNED\]\s*/i,'').split(/\s+[-–—]\s+/)[0])===normalizeCare(p.name)))uses.add(d);
+      }
+      return !uses.has(dateKey)&&uses.size<max;
+    });
+    const pm=select(pmRole);
+    // A conservative initial reference: Vitamin C on repair/reset mornings only.
+    // No automatic escalation to daily use or stacking of new active treatments.
+    const am=[2,3,6].includes(weekday)?select('vitamin_c'):undefined;
+    const originalNotes=[text(routine.improvementFocus),...((Array.isArray(routine.other)?routine.other:[]) as string[])];
+    const realHold=originalNotes.some(n=>typeof n==='string'&&faceConcern.test(n)&&skinConcern.test(n)&&/\b(?:reported|current|active|persistent|worsening|severe|clinician|doctor|dermatolog\w*)\b/i.test(n)&&! /\b(?:neck|future|track|monitor|report if|tolerance is not established)\b/i.test(n));
+    const isActiveStep=(step:string)=>/^\[OWNED\]/i.test(step)&&/\b(?:vitamin c|niacinamide|retinol|salicylic acid|azelaic acid)\b/i.test(step.split(/\s+[-–—]\s+/)[0]);
+    // Remove a persisted test step before recomputing; it is never a full-face treatment.
+    routine.evening=routine.evening.filter((x:string)=>!x.startsWith('[DO] Small-area tolerance test:'));
+    for(const slot of ['morning','evening']){
+      routine[slot]=routine[slot].filter((step:string)=>{
+        if(!isActiveStep(step))return true;
+        const identity=normalizeCare(step.replace(/^\[OWNED\]\s*/i,'').split(/\s+[-–—]\s+/)[0]);
+        const match=ready.find(p=>normalizeCare(p.name)===identity);
+        if(!match)return true;
+        if(match.state!=='tolerated'||realHold)return false;
+        // A reference serum is governed by the chosen dated slot, not the model's prose.
+        // Explicit existing non-reference/configured treatments remain model-led.
+        return !match.reference||(slot==='morning'?am?.name===match.name:pm?.name===match.name);
+      });
+    }
+    const apply=(slot:'morning'|'evening',choice:ReturnType<typeof select>)=>{
+      const steps:string[]=routine[slot];
+      if(!choice||!choice.reference||realHold||status.state==='irritated')return false;
+      const owned=steps.filter(x=>/^\[OWNED\]/i.test(x));
+      // Require cleanser + moisturiser and (AM) sunscreen already selected. Never fill over a conflicting active/clinical review.
+      const cleanser=owned.find(x=>/\b(?:cleanser|face ?wash)\b/i.test(x.split(/\s+[-–—]\s+/)[0]));
+      const moisturizer=owned.find(x=>/\b(?:hydro boost|moisturi[sz]er|hydrating gel|barrier cream)\b/i.test(x.split(/\s+[-–—]\s+/)[0]));
+      const sunscreen=owned.find(x=>/\b(?:spf|sunscreen)\b/i.test(x.split(/\s+[-–—]\s+/)[0]));
+      const notes=[...originalNotes,...steps];
+      const genericToleranceReview=(x:string)=>/^\[REVIEW\] (?:Confirm availability and suitability before use:|Active treatment remains on hold until its documented tolerance is established:)/i.test(x);
+      if(!cleanser||!moisturizer||(slot==='morning'&&!sunscreen)||notes.some(x=>/^\[REVIEW\]/i.test(x)&&normalizeCare(x).includes(normalizeCare(choice.name))&&skinRestriction.test(x)&&!genericToleranceReview(x)&&! /tolerance (?:is not established|is unknown)|confirm availability/i.test(x)))return false;
+      // Do not stack with another planned active or replace an established alternative regimen.
+      if(steps.some(x=>isActiveStep(x)&&!normalizeCare(x).includes(normalizeCare(choice.name))))return false;
+      const step=`[OWNED] ${choice.name} - ${choice.reference.instruction}`;
+      const next=steps.filter(x=>!isActiveStep(x)&&!(/^\[REVIEW\]/i.test(x)&&normalizeCare(x).includes(normalizeCare(choice.name))&&genericToleranceReview(x))&&!(/^\[DO\]/i.test(x)&&/skip|recovery night|avoid treatment|no (?:active|treatment)/i.test(x)));
+      next.splice(next.indexOf(moisturizer),0,step);
+      routine[slot]=next;
+      return true;
+    };
+    const didAm=apply('morning',am),didPm=apply('evening',pm);
+    if(testCandidate&&!realHold&&!didAm&&!didPm&&!routine.evening.some(isActiveStep)){
+      routine.evening.push(`[DO] Small-area tolerance test: ${testCandidate.name} — apply a tiny amount to an intact, unaffected inner forearm spot (about coin-sized), not the face or neck. Follow the bottle frequency; repeat the same test for 7–10 days and record the result. Stop and wash off if a reaction develops.`);
+    }
+    if(didAm||didPm){
+      // Remove obsolete generic no-treatment wording, not clinical safety notices.
+      const stale=(n:string)=>/tolerance (?:is not established|has not been established|is unknown)|no (?:active|treatment) serums|skip treatment serums|recovery rather than|barrier (?:recovery|repair) night|recovery night/i.test(n)&&! /^\[REVIEW\]/i.test(n);
+      routine.other=(Array.isArray(routine.other)?routine.other:[]).filter((n:string)=>!stale(n)&&!n.startsWith('[NOTE] Treatment rotation:'));
+      if(stale(text(routine.improvementFocus)))routine.improvementFocus='Follow the dated treatment rotation on unaffected facial skin. Record the product applied and any reaction; keep the neck concern separate.';
+      routine.other.push(`[NOTE] Treatment rotation: ${didAm?`AM ${am!.name}; `:''}${didPm?`PM ${pm!.name}`:'PM follows the remaining saved routine'}. Based on recorded product-specific tolerance; no automatic escalation.`);
+    }else{
+      const intended=ready.find(p=>p.role===pmRole);
+      const note=testCandidate&&!realHold&&!didAm&&!didPm?`Introduction phase: test ${testCandidate.name} on a small area only. No full-face use until you record a completed reaction-free test and suitability is established.`:pmRole==='reset'?'Saturday moisture/reset is intentional.':intended?.state==='paused'?'Treatment is paused because a safety restriction or reaction is recorded.':intended?.state==='unverified_label'?`Planned ${pmRole.replace(/_/g,' ')} night: the exact formulation of ${intended.name} is not verified; do not assume its concentration.`:intended?.state==='unknown'||intended?.state==='untested'?`Planned ${pmRole.replace(/_/g,' ')} night: ${intended.name} has no confirmed facial tolerance. Record prior tolerated use once; for a genuinely new product complete a small-area test before facial use.`:intended?'Treatment retained from saved routine; review current constraints.':`Planned ${pmRole.replace(/_/g,' ')} night: no eligible exact product and directions are recorded.`;
+      const old=Array.isArray(routine.other)?routine.other:[];
+      routine.other=[...old.filter((n:string)=>!n.startsWith('[NOTE] Treatment rotation:')),'[NOTE] Treatment rotation: '+note];
+    }
+    if(JSON.stringify(routine)!==before)changed++;
+  }
+  return changed;
 }
