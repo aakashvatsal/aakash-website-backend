@@ -628,3 +628,34 @@ describe('scoped persistence',()=>{
     expect(findOneAndUpdate).toHaveBeenCalledWith({dateKey:original.dateKey,isActive:true,status:'planned',lockedByOwner:{$ne:true},version:3},{$set:{meditation:next,generationReason:'test',generatedAt:expect.any(Date)},$inc:{version:1}},{new:true,runValidators:true});
   });
 });
+
+describe('skincare AI budget fallback',()=>{
+  it('refreshes valid saved care locally when the internal hard cap blocks AI; never changes gym or diet',async()=>{
+    const service=Object.create(HealthPlannerService.prototype) as any;
+    service.aiUsage={assertBudget:jest.fn().mockRejectedValue(new Error('HSAKAA AI hard daily budget has been reached.')),record:jest.fn(),isBudgetExceeded:()=>true};
+    service.aiService={generateStructuredResponse:jest.fn()};
+    const names=['CeraVe Face Wash','Neutrogena Hydro Boost Gel','Minimalist Light Fluid SPF 50','Minimalist Niacinamide 10%','The Ordinary Caffeine 5% + EGCG'];
+    const context={today:'2026-12-16',productInventory:{products:names.map(name=>({name,category:'skincare',routineEligible:true,availability:'owned',status:'in_use',ingredients:[]}))},recentOwnerUpdates:[{domain:'skincare',update:'Skin routine status: face calm; tolerated: Minimalist Niacinamide 10%, The Ordinary Caffeine 5% + EGCG; untested: ; paused: ; stable: 4+ weeks'}]};
+    const current={skincare:{morning:['[OWNED] CeraVe Face Wash - cleanse','[OWNED] Neutrogena Hydro Boost Gel - moisturise','[OWNED] Minimalist Light Fluid SPF 50 - sunscreen'],evening:['[OWNED] CeraVe Face Wash - cleanse','[OWNED] Neutrogena Hydro Boost Gel - moisturise'],other:[],improvementFocus:'Follow regimen'},bodyCare:{morning:['[DO] Rinse body'],evening:['[DO] Change clothes'],other:[],improvementFocus:'Gentle care'},training:{title:'unchanged'},nutrition:{meals:['unchanged']}};
+    const patch=await service.generateScopedPatch('skincare','2026-12-16',current,context,{},[],'test');
+    expect(Object.keys(patch).sort()).toEqual(['bodyCare','skincare']);expect(patch.skincare.evening.join(' ')).toContain('Niacinamide 10%');expect(patch.skincare.morning.join(' ')).toContain('Caffeine');expect(patch.skincare.other.join(' ')).toContain('AI budget exhausted');expect(service.aiService.generateStructuredResponse).not.toHaveBeenCalled();
+  });
+});
+
+
+describe('automatic evidence refresh',()=>{
+  function service(){const s=Object.create(HealthPlannerService.prototype) as any;s.getWindow=jest.fn().mockResolvedValue({setup:{planReady:true},coverage:{today:'2026-12-16'},days:[{dateKey:'2026-12-16',status:'planned'},{dateKey:'2026-12-17',status:'planned'},{dateKey:'2026-12-18',status:'completed'},{dateKey:'2026-12-19',status:'planned',lockedByOwner:true}]});s.evidenceSettingsModel={findOne:()=>({lean:()=>({exec:async()=>null})})};s.queueAutomaticDay=jest.fn().mockResolvedValue(undefined);return s;}
+  it('queues only future unlocked dates for the matching photo scope',async()=>{
+    const s=service(); await s.queueEvidenceRefresh('haircare','photo:abc:1');
+    expect(s.queueAutomaticDay).toHaveBeenCalledTimes(1);
+    expect(s.queueAutomaticDay).toHaveBeenCalledWith('2026-12-17',true,'evidence_refresh',2,'evidence:photo:abc:1:haircare:2026-12-17','haircare');
+  });
+  it('queues one advisory strategy job for a report instead of starting or editing supplements',async()=>{
+    const s=service();await s.queueEvidenceRefresh('evidence_strategy','report:abc:1');
+    expect(s.queueAutomaticDay).toHaveBeenCalledTimes(1);
+    expect(s.queueAutomaticDay).toHaveBeenCalledWith('2026-12-16',true,'evidence_strategy',1,'evidence:report:abc:1:strategy','evidence_strategy');
+  });
+  it('respects locked automation settings',async()=>{
+    const s=service();s.evidenceSettingsModel={findOne:()=>({lean:()=>({exec:async()=>({autonomy:{skincareRoutine:'locked'}})})})};await s.queueEvidenceRefresh('skincare','photo:abc:1');expect(s.queueAutomaticDay).not.toHaveBeenCalled();
+  });
+});

@@ -1,4 +1,4 @@
-import { applySkinTreatmentRotation, skinTreatmentReadiness, adaptiveContextHash, buildAdaptiveRequests, compactPlanningContext, formatDailyCareInstructions, carePlanningCatalog, guardOwnedCareSteps, repairBasicCareRoutines, guardCarePurchaseRecommendations, hasGymGoal, inventoryForPlanning, shouldRefreshAdaptiveDay } from './health-adaptive-care';
+import { applyHairTreatmentRotation, goalSpecificTrainingIssues, applySkinTreatmentRotation, skinTreatmentReadiness, adaptiveContextHash, buildAdaptiveRequests, compactPlanningContext, formatDailyCareInstructions, carePlanningCatalog, guardOwnedCareSteps, repairBasicCareRoutines, guardCarePurchaseRecommendations, hasGymGoal, inventoryForPlanning, shouldRefreshAdaptiveDay } from './health-adaptive-care';
 const now = new Date('2026-12-13T00:00:00Z');
 const owned = { _id: 'one', name: 'Gentle Face Cleanser', category: 'skincare', status: 'in_use', ingredients: ['known label ingredient'] };
 const setup = { baseline: { onboardingCompleted: true }, goals: [], photos: [], sourceReports: [], products: { products: [] } };
@@ -214,7 +214,7 @@ describe('day-specific treatment readiness and PDF rotation',()=>{
     const d=day('2026-12-14');
     applySkinTreatmentRotation({days:[d]},{...baseline,recentCareLogs:{skincare:[{routineItems:[{productName:'Minimalist Retinol 0.3%',applicationAreas:['face'],status:'skipped',reactions:['none']}]}]}});
     expect(d.skincare.evening.filter(x=>x.startsWith('[OWNED]'))).toHaveLength(2);
-    expect(d.skincare.evening.join(' ')).toContain('Small-area tolerance test');
+    expect(d.skincare.evening.join(' ')).not.toContain('Small-area tolerance test');
     expect(d.skincare.other.join(' ')).toContain('Reference PM target:');
   });
   it('accepts a recorded facial applied log with explicit no-reaction outcome',()=>{
@@ -278,13 +278,13 @@ describe('day-specific treatment readiness and PDF rotation',()=>{
     expect(d.skincare.other.join(' ')).toContain('Seek assessment');
     expect(applySkinTreatmentRotation({days:[d]},ctx)).toBe(0);
   });
-  it('shows distinct intended PM targets and actionable small-area testing when no tolerance is documented',()=>{
+  it('shows distinct intended PM targets without inventing a new-product test when history is unknown',()=>{
     const dates=['2026-12-16','2026-12-17','2026-12-18','2026-12-19','2026-12-20','2026-12-21','2026-12-22'];
     const days=dates.map(day);applySkinTreatmentRotation({days},{...baseline,today:dates[0]});
     expect(days[0].skincare.other.join(' ')).toContain('Reference PM target: Minimalist Niacinamide 10%');
     expect(days[1].skincare.other.join(' ')).toContain('Reference PM target: Minimalist Retinol 0.3%');
     expect(days[4].skincare.other.join(' ')).toContain('Reference PM target: Minimalist Salicylic Acid 2%');
-    for(const d of days){expect(d.skincare.evening.filter(x=>x.startsWith('[OWNED]'))).toHaveLength(2);expect(d.skincare.evening.join(' ')).toContain('Small-area tolerance test: Minimalist Niacinamide 10%');}
+    for(const d of days){expect(d.skincare.evening.filter(x=>x.startsWith('[OWNED]'))).toHaveLength(2);expect(d.skincare.evening.join(' ')).not.toContain('Small-area tolerance test');}
   });
   it('recreates all seven intended evening slots after truthful history is present, with prior saved dates counted',()=>{
     const dates=['2026-12-16','2026-12-17','2026-12-18','2026-12-19','2026-12-20','2026-12-21','2026-12-22'];
@@ -299,4 +299,93 @@ describe('day-specific treatment readiness and PDF rotation',()=>{
     expect(formatDailyCareInstructions({days:[d]},ctx)).toBe(0);
   });
 
+});
+
+describe('complete face, eye and underarm routine',()=>{
+  const names=['CeraVe Face Wash','Neutrogena Hydro Boost Gel','Minimalist Light Fluid SPF 50','The Ordinary Caffeine 5% + EGCG','Minimalist Vitamin C 10%','Minimalist Niacinamide 10%','Minimalist Retinol 0.3%','Minimalist Salicylic Acid 2%','Minimalist Azelaic Acid 10%'];
+  const products=[...names.map(name=>({...owned,name,ingredients:[],...(name.includes('Azelaic')?{ingredients:['Azelaic Acid 10%'],usageInstructions:['Apply a thin layer to affected facial areas once daily at night.']}: {})})),...['Bioderma Body Wash','Minimalist Niacinamide Body Lotion','WishCare Body Sunscreen SPF 50','Chemist at Play Underarm Roll-on','Nivea Men Deep Impact Underarm'].map(name=>({...owned,name,category:'personal_care',ingredients:[]}))];
+  const inventory=inventoryForPlanning({products},now);
+  const report=`Skin routine status: face calm; tolerated: ${[...names.slice(3),'Chemist at Play Underarm Roll-on','Nivea Men Deep Impact Underarm'].join(', ')}; untested: ; paused: ; stable: 4+ weeks`;
+  const ctx={today:'2026-12-16',productInventory:{products:inventory},recentOwnerUpdates:[{domain:'skincare',update:report}]};
+  const makeDay=(dateKey:string)=>({dateKey,skincare:{morning:['[OWNED] CeraVe Face Wash - cleanse','[OWNED] Neutrogena Hydro Boost Gel - moisturise','[OWNED] Minimalist Light Fluid SPF 50 - sunscreen'],evening:['[OWNED] CeraVe Face Wash - cleanse','[OWNED] Neutrogena Hydro Boost Gel - moisturise'],improvementFocus:'Follow routine.',other:[] as string[]},bodyCare:{morning:['[OWNED] Bioderma Body Wash - cleanse','[OWNED] Minimalist Niacinamide Body Lotion - moisturise','[OWNED] Nivea Men Deep Impact Underarm - apply','[OWNED] WishCare Body Sunscreen SPF 50 - sunscreen'],evening:['[OWNED] Bioderma Body Wash - cleanse','[OWNED] Minimalist Niacinamide Body Lotion - moisturise'],other:[] as string[],improvementFocus:'Gentle body care.'}});
+  it('schedules the complete seven-day rotation with eye care, vitamin C and both roll-ons; Friday progresses to the verified azelaic label',()=>{
+    const dates=['2026-12-16','2026-12-17','2026-12-18','2026-12-19','2026-12-20','2026-12-21','2026-12-22'];
+    const precedingPlanDays:ReturnType<typeof makeDay>[]=[];
+    const pm=['Niacinamide 10%','Retinol 0.3%','Azelaic Acid 10%',null,'Salicylic Acid 2%','Retinol 0.3%','Niacinamide 10%'];
+    const roll=['Chemist at Play','Nivea','Chemist at Play','Nivea','Nivea','Chemist at Play','Nivea'];
+    dates.forEach((date,i)=>{
+      const day=makeDay(date);const context={...ctx,precedingPlanDays};
+      expect(applySkinTreatmentRotation({days:[day]},context)).toBe(1);
+      expect(day.skincare.morning.map(x=>x.split(' - ')[0])).toEqual(names.slice(0,1).concat(names[3],names[4],names[1],names[2]).map(x=>`[OWNED] ${x}`));
+      expect(day.skincare.evening[1]).toContain('Caffeine 5% + EGCG');
+      if(pm[i])expect(day.skincare.evening[2]).toContain(pm[i]);else expect(day.skincare.evening).toHaveLength(3);
+      expect(day.skincare.evening.at(-1)).toContain('Hydro Boost');
+      const allBody=[...day.bodyCare.morning,...day.bodyCare.evening];
+      expect(allBody.filter(x=>/\b(?:Chemist at Play|Nivea)\b/.test(x))).toHaveLength(1);
+      expect(day.bodyCare.morning[2]).toContain(roll[i]);
+      expect(day.skincare.other.join(' ')).toContain('Product coverage:');
+      expect(applySkinTreatmentRotation({days:[day]},context)).toBe(0);
+      precedingPlanDays.push(day);
+    });
+  });
+  it('holds ambiguous azelaic formulation while keeping the rest of the established routine',()=>{
+    const day=makeDay('2026-12-18');const altered=inventoryForPlanning({products:products.map(p=>p.name.includes('Azelaic')?{...p,name:'Minimalist Azelaic Acid',ingredients:[],usageInstructions:[]}:p)},now);
+    applySkinTreatmentRotation({days:[day]},{...ctx,productInventory:{products:altered}});
+    expect(day.skincare.evening[2]).toContain('Niacinamide 10%');expect(day.skincare.other.join(' ')).toContain('exact label/directions needed');
+  });
+  it('does not promote an untested eye serum or acid roll-on or ignore a recorded eye reaction',()=>{
+    const day=makeDay('2026-12-16');const noHistory={...ctx,recentOwnerUpdates:[]};
+    applySkinTreatmentRotation({days:[day]},noHistory);
+    expect([...day.skincare.morning,...day.skincare.evening].join(' ')).not.toContain('[OWNED] The Ordinary');
+    expect(day.bodyCare.morning.join(' ')).toContain('Nivea');expect(day.bodyCare.morning.join(' ')).not.toContain('[OWNED] Chemist at Play');
+    const reaction=makeDay('2026-12-16');applySkinTreatmentRotation({days:[reaction]},{...ctx,recentCareLogs:{skincare:[{routineItems:[{productName:'The Ordinary Caffeine 5% + EGCG',applicationAreas:['eyes'],status:'applied',reactions:['burning'],reactionSeverity:2}]}]}});
+    expect(reaction.skincare.morning.join(' ')).not.toContain('[OWNED] The Ordinary');expect(reaction.skincare.evening.join(' ')).toContain('Niacinamide 10%');
+  });
+  it('accepts actual eye-area and underarm application evidence without forcing a face-use confirmation',()=>{
+    const d=makeDay('2026-12-16');const actual={...ctx,recentOwnerUpdates:[],recentCareLogs:{skincare:[{date:'2026-12-15',routineItems:[{productName:'The Ordinary Caffeine 5% + EGCG',applicationAreas:['eyes'],status:'applied',reactions:['none']},{productName:'Chemist at Play Underarm Roll-on',applicationAreas:['underarms'],status:'applied',reactions:['none']}]}]}};
+    applySkinTreatmentRotation({days:[d]},actual);expect(d.skincare.morning[1]).toContain('Caffeine');expect(d.bodyCare.morning[2]).toContain('Chemist at Play');
+  });
+});
+
+
+describe('evidence coaching and owned scalp products',()=>{
+  const hair = (name:string,subCategory:string, extra:any={})=>({name,category:'haircare',status:'in_use',subCategory,routineEligible:true,...extra});
+  const products=[hair('Scalpe Pro','anti dandruff shampoo'),hair('Sebamed Shampoo','regular shampoo')];
+  const makeDay=(dateKey:string)=>({dateKey,haircare:{washDay:true,routine:['[OWNED] Sebamed Shampoo - wash scalp'],improvementFocus:'Regular wash'}});
+  it('uses both shampoos on separate suitable wash days without requiring an ingredient list for verified Scalpe Pro',()=>{
+    const plan={days:[makeDay('2026-12-17'),makeDay('2026-12-18')]};
+    applyHairTreatmentRotation(plan,{productInventory:{products}});
+    expect(plan.days[0].haircare.routine[0]).toContain('Scalpe Pro');
+    expect(plan.days[0].haircare.routine.join(' ')).not.toContain('Sebamed');
+    expect(plan.days[1].haircare.routine[0]).toContain('Sebamed');
+  });
+  it('does not substitute Scalpe Plus, a reaction-flagged product, or override configured timing',()=>{
+    for(const ctx of [{productInventory:{products:[hair('Scalpe Plus','anti dandruff shampoo'),products[1]]}},{productInventory:{products:[{...products[0],routineEligible:false},products[1]]}},{productInventory:{products},haircareProducts:[{name:'Scalpe Pro',schedule:{frequency:'weekly',daysOfWeek:[2]}}]}]) {
+      const plan={days:[makeDay('2026-12-17')]}; expect(applyHairTreatmentRotation(plan,ctx)).toBe(0);expect(plan.days[0].haircare.routine[0]).toContain('Sebamed');
+    }
+  });
+  it('requests direct core work for a suitable lifting day but not a recovery day or trainer program',()=>{
+    const context={goals:[{status:'active',targetValue:'Six pack abs'}]};
+    const day={dateKey:'2026-12-17',recoveryMode:'maintain',training:{intensity:'moderate',exercises:[{name:'Dumbbell press'}],deloadNote:'Reduce load if recovery drops'}};
+    expect(goalSpecificTrainingIssues({days:[day]},context,[])).toHaveLength(1);
+    expect(goalSpecificTrainingIssues({days:[{...day,training:{...day.training,exercises:[{name:'Dead bug'}]}}]},context,[])).toHaveLength(0);
+    expect(goalSpecificTrainingIssues({days:[{...day,recoveryMode:'recover'}]},context,[])).toHaveLength(0);
+    expect(goalSpecificTrainingIssues({days:[day]},{...context,baseline:{gym:{planningMode:'trainer_program'}}},[])).toHaveLength(0);
+  });
+  it('does not require consecutive core sessions',()=>{
+    const day={dateKey:'2026-12-17',recoveryMode:'maintain',training:{intensity:'moderate',exercises:[{name:'Dumbbell press'}]}};
+    expect(goalSpecificTrainingIssues({days:[day]},{goals:[{status:'active',title:'6 pack'}]},[{dateKey:'2026-12-16',training:{exercises:[{name:'Side plank'}]}}])).toHaveLength(0);
+  });
+  it('flags evidence requests for reminder tasks and distinguishes failed analysis from absent uploads',()=>{
+    const r=buildAdaptiveRequests({...setup,goals:[{category:'gym',status:'active',targetValue:'Six pack'}],photos:[{_id:'photo1',category:'body',takenAt:now,analyzedAt:null}],sourceReports:[{_id:'report1',reportDate:now,analyzedAt:null}]},{},now);
+    expect(r.some(x=>x.key==='adaptive:analysis_pending:photo:photo1')).toBe(true);
+    expect(r.some(x=>x.key==='adaptive:analysis_pending:report:report1')).toBe(true);
+    expect(buildAdaptiveRequests(setup,{},now).find(x=>x.key==='adaptive:existing_reports')?.priority).toBe('important');
+  });
+});
+
+it('notifies for documented due and overdue report follow-ups, not invented retests',()=>{
+ const sourceReports=[{_id:'r',reportDate:now,analysis:{followUpTests:[{testName:'Documented follow-up',source:'report_explicit',status:'scheduled',dueAt:'2026-12-12'},{testName:'Unknown date',source:'report_explicit',status:'needs_confirmation'},{testName:'Invented',source:'ai_inference',status:'scheduled',dueAt:'2026-12-12'}]}}];
+ const req=buildAdaptiveRequests({...setup,sourceReports},{},now).filter(r=>r.key.startsWith('adaptive:lab_followup'));
+ expect(req).toHaveLength(1); expect(req[0].title).toContain('Documented follow-up');
 });

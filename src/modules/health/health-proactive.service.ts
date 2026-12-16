@@ -197,6 +197,12 @@ export class HealthProactiveService {
     };
   }
 
+  @Cron('0 */30 * * * *', { timeZone: TIMEZONE })
+  async evidenceAttentionCron() {
+    try { await this.syncAttention(); }
+    catch(error) { this.logger.warn(`Health evidence attention sync skipped: ${error instanceof Error ? error.message : String(error)}`); }
+  }
+
   @Cron('0 45 6 * * *', { timeZone: TIMEZONE })
   async proactiveMorningCron() {
     try {

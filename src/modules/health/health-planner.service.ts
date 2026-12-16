@@ -83,7 +83,7 @@ import {
 } from './schemas/health-source-report.schema';
 import { HealthOwnerUpdate } from './schemas/health-owner-update.schema';
 import { HealthStrategy } from './schemas/health-strategy.schema';
-import { applySkinTreatmentRotation, skinTreatmentReadiness, adaptiveContextHash, buildAdaptiveRequests, carePlanningCatalog, compactPlanningContext, formatDailyCareInstructions, guardOwnedCareSteps, repairBasicCareRoutines, guardCarePurchaseRecommendations, inventoryForPlanning, shouldRefreshAdaptiveDay } from './health-adaptive-care';
+import { applyHairTreatmentRotation, goalSpecificTrainingIssues, applySkinTreatmentRotation, skinTreatmentReadiness, adaptiveContextHash, buildAdaptiveRequests, carePlanningCatalog, compactPlanningContext, formatDailyCareInstructions, guardOwnedCareSteps, repairBasicCareRoutines, guardCarePurchaseRecommendations, inventoryForPlanning, shouldRefreshAdaptiveDay } from './health-adaptive-care';
 
 const TIMEZONE = 'Asia/Kolkata';
 // `aheadDays` is the public API field name for backwards compatibility, but
@@ -930,7 +930,7 @@ export class HealthPlannerService {
 
   getPolicy() {
     return {
-      version: 'health-os-v3.2-treatment-identity',
+      version: 'health-os-v3.4-evidence-coaching',
       timezone: TIMEZONE,
       coverage: {
         aheadDays: DEFAULT_AHEAD_DAYS,
@@ -1125,7 +1125,7 @@ export class HealthPlannerService {
       dto.targetDate,
       dto.relativeMonths,
     );
-    return this.goalModel.create({
+    const saved = await this.goalModel.create({
       ...dto,
       targetDate: dto.targetDate ? new Date(dto.targetDate) : null,
       relativeMonths:
@@ -1135,7 +1135,11 @@ export class HealthPlannerService {
       status: HealthGoalStatus.ACTIVE,
       isActive: true,
     });
+    if (this.isTrainingGoal(saved.category)) await this.scheduleEvidenceRefresh('gym',`goal:${saved._id}:${randomUUID()}`);
+    return saved;
   }
+
+  private isTrainingGoal(category: string) { return /^(gym|fitness|training|strength|muscle|body|body_composition|weight)$/i.test(category); }
 
   async updateGoal(id: string, dto: UpdateHealthGoalDto) {
     this.assertObjectId(id, 'goal ID');
@@ -1157,7 +1161,7 @@ export class HealthPlannerService {
         : mode === HealthGoalHorizonMode.RELATIVE
           ? { targetDate: null, relativeMonths }
           : { targetDate: null, relativeMonths: null };
-    return this.goalModel
+    const saved = await this.goalModel
       .findByIdAndUpdate(
         new Types.ObjectId(id),
         { $set: { ...dto, ...horizonFields } },
@@ -1165,6 +1169,8 @@ export class HealthPlannerService {
       )
       .lean()
       .exec();
+    if (saved && this.isTrainingGoal(saved.category)) await this.scheduleEvidenceRefresh('gym',`goal:${saved._id}:${randomUUID()}`);
+    return saved;
   }
 
   async removeGoal(id: string) {
@@ -1455,7 +1461,7 @@ export class HealthPlannerService {
       data: file.buffer,
     });
     try {
-      return await this.photoModel.create({
+      const saved = await this.photoModel.create({
         category: input.category,
         angle: normalizedAngle,
         takenAt,
@@ -1473,6 +1479,9 @@ export class HealthPlannerService {
         analyzedAt,
         isActive: true,
       });
+      const scopes = {skin:'skincare',hair:'haircare',body:'gym'} as const;
+      if (analyzedAt && scopes[input.category]) { const revision=`photo:${saved._id}:${+analyzedAt}`; await this.scheduleEvidenceRefresh(scopes[input.category],revision); if(input.category!==HealthPhotoCategory.BODY) await this.scheduleEvidenceRefresh('evidence_strategy',revision); }
+      return saved;
     } catch (error) {
       await this.objectStorage.deleteObject(stored.key).catch(() => undefined);
       throw error;
@@ -1649,6 +1658,7 @@ export class HealthPlannerService {
       throw error;
     }
     await this.refreshLabFollowUpsForPlannedWindow();
+    if (analyzedAt) await this.scheduleEvidenceRefresh('evidence_strategy',`report:${saved._id}:${+analyzedAt}`);
     return saved;
   }
 
@@ -1734,6 +1744,7 @@ export class HealthPlannerService {
         usage: result.usage,
         metadata: { operation: 'health_source_report_reanalysis' },
       });
+      await this.scheduleEvidenceRefresh('evidence_strategy',`report:${report._id}:${+new Date(report.analyzedAt!)}`);
       return report.toObject();
     } catch (error) {
       await this.aiUsage.record({
@@ -1830,7 +1841,7 @@ export class HealthPlannerService {
     try {
       await this.aiUsage.assertBudget(HsakaaAiUsageFeature.HEALTH_PLANNER);
       await this.enrichOwnedCareLabels(context);
-      const contextJson = compactPlanningContext(context, PLANNING_CONTEXT_MAX_CHARS);
+      const contextJson = JSON.stringify({context:JSON.parse(compactPlanningContext(context, PLANNING_CONTEXT_MAX_CHARS)), reportMeasurements:(context.uploadedHealthReportEvidence??[]).slice(0,6).map(r=>({label:r.label,reportDate:r.reportDate,measurements:r.analysis?.structuredMeasurements?.slice(0,80)??[],professionalInstructions:r.analysis?.professionalInstructions??[]}))});
       let result =
         await this.aiService.generateStructuredResponse<AiHealthStrategy>({
           name: 'hsakaa_health_strategy_v26',
@@ -2150,7 +2161,7 @@ export class HealthPlannerService {
             {$set:{...scopedHealthPatch(options.scope,patch), generationReason:options.reason, generatedAt:new Date()}, $inc:{version:1}},
             {new:true, runValidators:true},
           ).exec();
-          if (saved) { persistedDates.push(dateKey); await this.healthProgressService.syncPlanTasksForDates([dateKey]).catch(()=>this.logger.warn('Scoped Health plan saved; task sync needs retry.')); }
+          if (saved) { persistedDates.push(dateKey); const priorIndex=existing.findIndex(d=>d.dateKey===dateKey); if(priorIndex>=0)existing[priorIndex]=(typeof saved.toObject==='function'?saved.toObject():saved) as typeof existing[number]; await this.healthProgressService.syncPlanTasksForDates([dateKey]).catch(()=>this.logger.warn('Scoped Health plan saved; task sync needs retry.')); }
         }
         return {...(await this.getWindow(safeAheadDays)), generation:{generated:persistedDates.length,dateKeys:persistedDates,reason:options.reason,scope:options.scope}};
       }
@@ -2286,12 +2297,13 @@ export class HealthPlannerService {
         this.ownerUpdateModel.findOne({domain:HealthOwnerUpdateDomain.SKINCARE,isActive:true,update:/^Skin routine status:/i}).sort({effectiveAt:-1,createdAt:-1}).lean().exec(),
       ]);
       const context = {today,productInventory: {products: inventoryForPlanning(products)}, skincareProducts, haircareProducts,recentOwnerUpdates,latestSkinRoutineStatus,recentCareLogs:{skincare:recentSkinLogs},precedingPlanDays:[...priorCareDays] as unknown[]};
+      const hairContext = scope==='haircare'||scope==='general' ? await this.buildPlanningContext() : undefined;
       for (const day of days) {
         const draft = JSON.parse(JSON.stringify(day));
         const beforeCare=JSON.stringify([draft.skincare,draft.bodyCare,draft.haircare]);
         guardOwnedCareSteps({days:[draft]},context);
         const guarded=beforeCare!==JSON.stringify([draft.skincare,draft.bodyCare,draft.haircare])?1:0;
-        const count = guarded + repairBasicCareRoutines({days:[draft]},context) + formatDailyCareInstructions({days:[draft]},context) + applySkinTreatmentRotation({days:[draft]},context);
+        const count = guarded + repairBasicCareRoutines({days:[draft]},context) + formatDailyCareInstructions({days:[draft]},context) + applySkinTreatmentRotation({days:[draft]},context) + (hairContext ? applyHairTreatmentRotation({days:[draft]},hairContext) : 0);
         const repairFields = scope === 'general' ? ['skincare','bodyCare','haircare'] : healthRegenerationFields(scope);
         const patch = Object.fromEntries(repairFields.filter(key=>JSON.stringify(draft[key])!==JSON.stringify((day as unknown as Record<string,unknown>)[key])).map(key=>[key,draft[key]]));
         if (!count || !Object.keys(patch).length) {context.precedingPlanDays.push(day);continue;}
@@ -2381,8 +2393,89 @@ export class HealthPlannerService {
       jobs.find({...range,state:'failed'}).sort({updatedAt:-1}).limit(1).next(),
     ]);
     // Suppress historic errors if a subsequent job saved this date.
-    const resolved = failure ? await this.planModel.exists({dateKey:failure.dateKey,isActive:true,generatedAt:{$gte:failure.createdAt}}).exec() : null;
+    const resolved = failure && !['evidence_strategy','photo_analysis','report_analysis'].includes(failure.scope??'') ? await this.planModel.exists({dateKey:failure.dateKey,isActive:true,generatedAt:{$gte:failure.createdAt}}).exec() : null;
     return {bufferDate,bufferReady:Boolean(buffer),queued,running,latestFailure: failure && !resolved ? {dateKey:failure.dateKey,error:failure.error,updatedAt:failure.updatedAt} : null};
+  }
+
+  // Use the existing persistent generation queue. Evidence events are idempotent;
+  // only future unlocked days are changed automatically (today may be in progress).
+  private async queueEvidenceRefresh(scope: 'skincare'|'haircare'|'gym'|'evidence_strategy', revision: string) {
+    const window = await this.getWindow(PREFILL_AHEAD_DAYS);
+    if (!window.setup.planReady) return;
+    const today = window.coverage.today;
+    if(scope!=='evidence_strategy') {
+      const settings=await this.evidenceSettingsModel.findOne({key:'owner',isActive:true}).lean().exec();
+      const autonomy=settings?.autonomy??DEFAULT_HEALTH_AUTONOMY;
+      const domain=scope==='skincare'?'skincareRoutine':scope==='haircare'?'haircareRoutine':'training';
+      if(autonomy[domain] && autonomy[domain]!=='autonomous') return;
+    }
+    if (scope === 'evidence_strategy') {
+      await this.queueAutomaticDay(today,true,'evidence_strategy',1,`evidence:${revision}:strategy`,scope);
+    } else {
+      for (const day of window.days) {
+        if (day.dateKey <= today || day.lockedByOwner || day.status !== HealthPlanStatus.PLANNED) continue;
+        await this.queueAutomaticDay(day.dateKey,true,'evidence_refresh',2,`evidence:${revision}:${scope}:${day.dateKey}`,scope);
+      }
+    }
+  }
+
+  private async scheduleEvidenceRefresh(scope: 'skincare'|'haircare'|'gym'|'evidence_strategy', revision: string) {
+    try { await this.queueEvidenceRefresh(scope,revision); }
+    catch(error) { this.logger.warn(`Health evidence refresh queue: ${this.errorMessage(error)}`); }
+  }
+
+  // Reconcile recent successfully analyzed evidence in case the upload process
+  // stopped between persisting its analysis and inserting the generation jobs.
+  @Cron('0 */15 * * * *', { timeZone: TIMEZONE })
+  async reconcileEvidenceRefresh() {
+    try {
+      const since = new Date(Date.now()-24*3600_000);
+      const [photos,reports] = await Promise.all([
+        this.photoModel.find({isActive:true, analyzedAt:{$gte:since}}).select('_id category analyzedAt').sort({analyzedAt:-1}).limit(12).lean().exec(),
+        this.sourceReportModel.find({isActive:true,analyzedAt:{$gte:since}}).select('_id analyzedAt').sort({analyzedAt:-1}).limit(5).lean().exec(),
+      ]);
+      // Stable revision keys make repeated reconciliation a no-op for saved jobs.
+      const scopes = {skin:'skincare',hair:'haircare',body:'gym'} as const;
+      const seen=new Set<string>();
+      for (const photo of photos) if(scopes[photo.category]&&!seen.has(photo.category)) { seen.add(photo.category); const revision=`photo:${photo._id}:${+new Date(photo.analyzedAt!)}`; await this.queueEvidenceRefresh(scopes[photo.category],revision); if(photo.category!==HealthPhotoCategory.BODY) await this.queueEvidenceRefresh('evidence_strategy',revision); }
+      for (const report of reports.slice(0,1)) await this.queueEvidenceRefresh('evidence_strategy',`report:${report._id}:${+new Date(report.analyzedAt!)}`);
+    } catch(error) { this.logger.warn(`Health evidence reconciliation: ${this.errorMessage(error)}`); }
+  }
+
+  // Persist a retry for files saved during budget/provider outages. At most one
+  // pending source of each type is scheduled per reconciliation; no repeat uploads.
+  @Cron('0 15 */2 * * *', {timeZone:TIMEZONE})
+  async retryPendingEvidenceCron() {
+    try {
+      const since=new Date(Date.now()-7*86400_000);
+      const [photo,report]=await Promise.all([
+        this.photoModel.findOne({isActive:true,analyzedAt:null,createdAt:{$gte:since}}).select('_id').sort({createdAt:-1}).lean().exec(),
+        this.sourceReportModel.findOne({isActive:true,analyzedAt:null,createdAt:{$gte:since}}).select('_id').sort({createdAt:-1}).lean().exec(),
+      ]);
+      const today=this.getIstDateKey();
+      if(photo) await this.queueAutomaticDay(today,true,'evidence_analysis',5,`evidence:analysis:photo:${photo._id}`,'photo_analysis');
+      if(report) await this.queueAutomaticDay(today,true,'evidence_analysis',5,`evidence:analysis:report:${report._id}`,'report_analysis');
+    } catch(error) {this.logger.warn(`Health pending evidence retry: ${this.errorMessage(error)}`);}
+  }
+
+  private async analyzePendingPhoto(id:string) {
+    this.assertObjectId(id,'photo ID');
+    const photo=await this.photoModel.findOne({_id:new Types.ObjectId(id),isActive:true}).select('+data').exec();
+    if(!photo||photo.analyzedAt)return;
+    const startedAt=Date.now();
+    try {
+      await this.aiUsage.assertBudget(HsakaaAiUsageFeature.HEALTH_PLANNER);
+      const [baseline,reports,previous]=await Promise.all([
+        this.baselineModel.findOne({key:'owner',isActive:true}).lean().exec(),
+        this.reportsService.findAll(),
+        this.photoModel.findOne({isActive:true,category:photo.category,angle:photo.angle,takenAt:{$lt:photo.takenAt},analyzedAt:{$ne:null}}).select('+data').sort({takenAt:-1}).exec(),
+      ]);
+      const result=await this.visionService.analyzePhoto({category:photo.category,angle:photo.angle,mimeType:photo.mimeType,data:await this.readPhotoBytes(photo),baselineContext:this.compactJson({baseline:baseline??{},latestHealthReports:reports.slice(0,4)},14000),previous:previous?{id:String(previous._id),takenAt:previous.takenAt,mimeType:previous.mimeType,data:await this.readPhotoBytes(previous)}:null});
+      const analyzedAt=new Date();
+      const saved=await this.photoModel.findOneAndUpdate({_id:photo._id,isActive:true,analyzedAt:null},{$set:{analysis:result.data,aiModel:result.model,aiResponseId:result.responseId,analyzedAt}},{new:true,runValidators:true}).exec();
+      await this.aiUsage.record({feature:HsakaaAiUsageFeature.HEALTH_PLANNER,status:HsakaaAiUsageStatus.SUCCESS,startedAt,model:result.model,responseId:result.responseId,usage:result.usage,metadata:{operation:'progress_photo_analysis_retry',category:photo.category}});
+      if(saved){const scopes={skin:'skincare',hair:'haircare',body:'gym'} as const;const revision=`photo:${saved._id}:${+analyzedAt}`;await this.scheduleEvidenceRefresh(scopes[photo.category],revision);if(photo.category!==HealthPhotoCategory.BODY)await this.scheduleEvidenceRefresh('evidence_strategy',revision);}
+    }catch(error){await this.aiUsage.record({feature:HsakaaAiUsageFeature.HEALTH_PLANNER,status:this.aiUsage.isBudgetExceeded(error)?HsakaaAiUsageStatus.BLOCKED:HsakaaAiUsageStatus.ERROR,startedAt,metadata:{operation:'progress_photo_analysis_retry',category:photo.category},error});throw error;}
   }
 
   async queueGeneration(dateKey?: string, force = false, scope = 'general') {
@@ -2427,6 +2520,18 @@ export class HealthPlannerService {
       const finish = (state: GenerationJob['state'], extra: Partial<GenerationJob> = {}) => jobs.updateOne({ _id: job._id, runToken }, { $set: { state, updatedAt: new Date(), ...extra } });
       try {
         const today = this.getIstDateKey();
+        if(job.scope==='photo_analysis'||job.scope==='report_analysis') {
+          const sourceId=job._id.split(':').pop()!;
+          if(job.scope==='photo_analysis') await this.analyzePendingPhoto(sourceId);
+          else {const report=await this.sourceReportModel.findOne({_id:new Types.ObjectId(sourceId),isActive:true}).select('analyzedAt').lean().exec();if(report&&!report.analyzedAt)await this.reanalyzeSourceReport(sourceId);}
+          await finish('completed',{error:''});return;
+        }
+        if (job.scope === 'evidence_strategy') {
+          // Strategy is advisory: do not edit or activate any supplement schedule.
+          await this.generateStrategy(false);
+          await finish('completed', {error:''}); return;
+        }
+        if (job.reason==='evidence_refresh' && job.dateKey<=today) {await finish('completed',{error:'Date reached today; automatic evidence reassessment preserves today’s execution.'});return;}
         if (job.dateKey < today || job.dateKey > this.addDays(today, MAX_AHEAD_DAYS - 1)) throw new Error('Date no longer in planning horizon.');
         const previous = await this.planModel.findOne({dateKey:job.dateKey,isActive:true}).lean().exec();
         const reason = `${job.reason}:${job._id}`;
@@ -2449,13 +2554,19 @@ export class HealthPlannerService {
     } finally { await this.runtimeLeases.release(lease); }
   }
 
-  private async queueAutomaticDay(dateKey: string, force: boolean, reason: string, priority: number, id: string) {
+  private async queueAutomaticDay(dateKey: string, force: boolean, reason: string, priority: number, id: string, scope?: string) {
     const jobs = this.generationJobs();
     const now = new Date();
-    const job: GenerationJob = { _id: id, dateKey, force, reason, priority, state: 'queued', attempts: 0, createdAt: now, updatedAt: now, nextRunAt: now };
-    await jobs.updateOne({ _id: id }, { $setOnInsert: job }, { upsert: true });
+    const job: GenerationJob = { _id: id, dateKey, force, reason, priority, ...(scope ? {scope} : {}), state: 'queued', attempts: 0, createdAt: now, updatedAt: now, nextRunAt: now };
+    const inserted=await jobs.updateOne({ _id: id }, { $setOnInsert: job }, { upsert: true });
+    if(reason.startsWith('evidence_') && reason!=='evidence_analysis' && inserted.upsertedCount) {
+      // Coalesce multiple photos/report uploads before the worker starts. A running job
+      // remains untouched; the new job will use the latest evidence at execution time.
+      await jobs.updateMany({_id:{$ne:id},scope,dateKey,state:'queued',reason,createdAt:{$lte:now}},{$set:{state:'completed',updatedAt:now,error:'Superseded by newer evidence; latest evidence is queued.'}});
+      await jobs.updateOne({_id:id,state:'queued'},{$set:{nextRunAt:new Date(+now+120_000)}});
+    }
     if (!force) await jobs.updateOne({ _id: id, state: 'completed' }, { $set: { state: 'queued', nextRunAt: now, updatedAt: now } });
-    await jobs.updateOne({ _id: id, state: 'failed', updatedAt: { $lte: new Date(+now - 3600_000) } }, { $set: { state: 'queued', nextRunAt: now, updatedAt: now } });
+    await jobs.updateOne({ _id: id, state: 'failed', ...(reason.startsWith('evidence_') ? {attempts:{$lt:3}} : {}), updatedAt: { $lte: new Date(+now - (reason==='evidence_analysis'?12:1)*3600_000) } }, { $set: { state: 'queued', nextRunAt: now, updatedAt: now } });
   }
 
   @Cron('0 */5 * * * *', { timeZone: TIMEZONE })
@@ -2595,13 +2706,13 @@ export class HealthPlannerService {
         ],
         autonomy: evidenceSettings?.autonomy ?? { ...DEFAULT_HEALTH_AUTONOMY },
       },
-      recentPhotoAnalyses: photos.map((photo) => ({
+      recentPhotoAnalyses: photos.filter(photo=>Boolean(photo.analyzedAt)).map((photo) => ({
         category: photo.category,
         angle: photo.angle,
         takenAt: photo.takenAt,
         analysis: photo.analysis,
       })),
-      uploadedHealthReportEvidence: sourceReports.map((report) => ({
+      uploadedHealthReportEvidence: sourceReports.filter(report=>Boolean(report.analyzedAt)).map((report) => ({
         label: report.label,
         reportDate: report.reportDate,
         originalName: report.originalName,
@@ -2632,7 +2743,7 @@ export class HealthPlannerService {
 
   private async enrichOwnedCareLabels(context: Awaited<ReturnType<HealthPlannerService['buildPlanningContext']>>) {
     if (context.careProductResearch.length) return;
-    const candidates = carePlanningCatalog(context).filter(p=>p.routineEligible && (!Array.isArray(p.ingredients) || !p.ingredients.length));
+    const candidates = carePlanningCatalog(context).filter(p=>p.routineEligible && !p.basicCare && !p.verifiedLabel && (!Array.isArray(p.ingredients) || !p.ingredients.length));
     context.careProductResearch = await this.marketResearchService.researchCareLabels(candidates.map(p=>({name:String(p.name ?? ''),brand:typeof p.brand==='string'?p.brand:undefined,variant:typeof p.variant==='string'?p.variant:undefined})));
   }
 
@@ -2663,8 +2774,9 @@ export class HealthPlannerService {
         if (['skincare','haircare','intimate_care'].includes(scope)) {
           guardOwnedCareSteps(merged,context); repairBasicCareRoutines(merged,context); formatDailyCareInstructions(merged,context);
           if(scope==='skincare') applySkinTreatmentRotation(merged,{...context,precedingPlanDays});
+          if(scope==='haircare') applyHairTreatmentRotation(merged,{...context,precedingPlanDays});
         }
-        issues = scope==='diet' ? this.findNutritionSpecificityIssues(merged) : [];
+        issues = scope==='diet' ? this.findNutritionSpecificityIssues(merged) : scope==='gym' ? goalSpecificTrainingIssues(merged,context,precedingPlanDays) : [];
         const matches:Record<string,RegExp>={diet:/nutrition|performance-nutrition/i,skincare:/skincare|body care/i,haircare:/haircare/i,intimate_care:/intimate care/i};
         if(matches[scope]) issues.push(...this.findDailyRegimenCompletenessIssues(merged).filter(issue=>matches[scope].test(issue)));
         await this.aiUsage.record({feature:HsakaaAiUsageFeature.HEALTH_PLANNER,status:issues.length?HsakaaAiUsageStatus.FALLBACK:HsakaaAiUsageStatus.SUCCESS,startedAt,model:result.model,responseId:result.responseId,usage:result.usage,metadata:{operation:'scoped_health_plan',scope,reason,dayCount:1,issueCount:issues.length}});
@@ -2672,7 +2784,21 @@ export class HealthPlannerService {
       }
       throw new Error(`Scoped Health plan remained incomplete: ${issues.slice(0,8).join('; ')}`);
     } catch(error) {
-      await this.aiUsage.record({feature:HsakaaAiUsageFeature.HEALTH_PLANNER,status:this.aiUsage.isBudgetExceeded(error)?HsakaaAiUsageStatus.BLOCKED:HsakaaAiUsageStatus.ERROR,startedAt,metadata:{operation:'scoped_health_plan',scope,reason,dayCount:1},error});
+      const blocked=this.aiUsage.isBudgetExceeded(error);
+      await this.aiUsage.record({feature:HsakaaAiUsageFeature.HEALTH_PLANNER,status:blocked?HsakaaAiUsageStatus.BLOCKED:HsakaaAiUsageStatus.ERROR,startedAt,metadata:{operation:'scoped_health_plan',scope,reason,dayCount:1},error});
+      // The established care rotation is deterministic. An exhausted AI budget must
+      // not prevent a valid saved skincare routine from being refreshed locally.
+      if(blocked && scope==='skincare' && !reason.startsWith('evidence_refresh')) {
+        const draft={...JSON.parse(JSON.stringify(current)),dateKey};
+        const merged={days:[draft]};
+        guardOwnedCareSteps(merged,context); repairBasicCareRoutines(merged,context); formatDailyCareInstructions(merged,context);
+        applySkinTreatmentRotation(merged,{...context,precedingPlanDays});
+        const failures=this.findDailyRegimenCompletenessIssues(merged).filter(issue=>/skincare|body care/i.test(issue));
+        if(!failures.length){
+          draft.skincare.other=[...(draft.skincare.other??[]).filter((x:string)=>!x.startsWith('[NOTE] Generation mode:')), '[NOTE] Generation mode: saved rotation refreshed locally; AI budget exhausted. No fresh AI strategy assessment was performed.'];
+          return scopedHealthPatch(scope,draft);
+        }
+      }
       throw error;
     }
   }
@@ -2707,7 +2833,7 @@ export class HealthPlannerService {
           const day = this.asRecord(value);
           return { dateKey: day.dateKey, status: day.status, skincare: day.skincare,
             haircare: day.haircare, bodyCare: day.bodyCare, intimateCare: day.intimateCare,
-            training: this.asRecord(day.training).title, recoveryMode: day.recoveryMode };
+            training: day.training, recoveryMode: day.recoveryMode };
         }),
         fullContext,
       );
@@ -2779,7 +2905,7 @@ export class HealthPlannerService {
           }),
         });
 
-      if (fullContext) { guardOwnedCareSteps(result.data, fullContext); repairBasicCareRoutines(result.data, fullContext); formatDailyCareInstructions(result.data, fullContext); applySkinTreatmentRotation(result.data, { ...fullContext, precedingPlanDays }); }
+      if (fullContext) { guardOwnedCareSteps(result.data, fullContext); repairBasicCareRoutines(result.data, fullContext); formatDailyCareInstructions(result.data, fullContext); applySkinTreatmentRotation(result.data, { ...fullContext, precedingPlanDays }); applyHairTreatmentRotation(result.data,{...fullContext,precedingPlanDays}); }
       const specificityIssues = [
         ...this.findNutritionSpecificityIssues(result.data),
         ...this.findNutritionDiversityIssues(
@@ -2787,6 +2913,7 @@ export class HealthPlannerService {
           nutritionDiversityContext,
         ),
         ...this.findDailyRegimenCompletenessIssues(result.data),
+        ...(fullContext ? goalSpecificTrainingIssues(result.data,fullContext,precedingPlanDays) : []),
       ];
       if (specificityIssues.length) {
         await this.aiUsage.record({
@@ -2834,10 +2961,11 @@ export class HealthPlannerService {
             })),
           }),
         });
-        if (fullContext) { guardOwnedCareSteps(result.data, fullContext); repairBasicCareRoutines(result.data, fullContext); formatDailyCareInstructions(result.data, fullContext); applySkinTreatmentRotation(result.data, { ...fullContext, precedingPlanDays }); }
+        if (fullContext) { guardOwnedCareSteps(result.data, fullContext); repairBasicCareRoutines(result.data, fullContext); formatDailyCareInstructions(result.data, fullContext); applySkinTreatmentRotation(result.data, { ...fullContext, precedingPlanDays }); applyHairTreatmentRotation(result.data,{...fullContext,precedingPlanDays}); }
         const retryIssues = [
           ...this.findNutritionSpecificityIssues(result.data),
           ...this.findDailyRegimenCompletenessIssues(result.data),
+        ...(fullContext ? goalSpecificTrainingIssues(result.data,fullContext,precedingPlanDays) : []),
         ];
         // Diversity alone must not prevent saving an otherwise valid day.
         if (retryIssues.length) {
@@ -3336,6 +3464,7 @@ export class HealthPlannerService {
       'The baseline describes current state; goals describe desired state. Apply governance.sourcePriority strictly: professional instructions > explicit owner updates > connected objective data > structured health logs > task completion > AI inference.',
       'Respect governance.autonomy. Autonomous domains may be adjusted within recorded constraints; approval domains must be proposed but not silently changed; never/locked domains must never be changed by the AI.',
       'Explicit clinician, dietitian or trainer constraints override generic advice.',
+      'GOAL-SPECIFIC COACHING: for visible abs/six-pack/abdominal definition, design progressive resistance plus direct core work on 2–3 suitable nonconsecutive days and sustainable overall body composition support; no spot reduction, crash diet, guaranteed body-fat target or photo-based fat estimate. Respect recovery, pain, equipment and trainer plan. Define weekly split and muscle groups, not just generic strength.',
       'Use the owner\'s actual gym goal, experience, equipment and limitations. If a goal is missing do not invent one; use conservative general activity until clarified. Use existing report dates, measurements, units and reference ranges as evidence for food-first suggestions; never infer a deficiency or prescribe treatment from absent data.',
       'If gym planningMode is hsakaa, design the programming direction yourself. If it is trainer_program, preserve the trainer program and only adapt recovery/cardio/accessory guidance around it.',
       'TRAINING STRUCTURE: preserve three distinct daily movement blocks: a morning walk/run/jog conditioning session, a separate evening resistance-training session, and a separate easy normal walk. Do not collapse them into one workout.',
@@ -3344,6 +3473,7 @@ export class HealthPlannerService {
       'Inventory availability and recorded adverse effects override convenience. Prefer suitable owned products, avoid duplicates, and do not use expired, empty, ordered or reaction-flagged products. An empty ingredient list alone is NOT a contraindication for an owned recognizable ordinary cleanser, moisturizer, sunscreen, regular shampoo or deodorant; select it for normal external label-directed use on unaffected skin. Unknown treatment formulation, actual incompatibility or a reported reaction requires review; do not guess an active strength or dose.',
       'PRODUCTS: use productInventory, configured skincare/haircare products, configuredSupplements and productPurchaseSignals when available, but Products OS is never a prerequisite for planning. Start with the owner inventory, exact variants, documented ingredients and observed tolerance; find a suitable existing product for each needed slot before proposing a purchase. Explain why a product is used, paused or unnecessary. ADD only for a genuine unmet need; if a same-purpose product exists but suitability is uncertain, use REVIEW. Do not invent formulations or strengths.',
       'For skincare/haircare/bodycare, productRecommendations may name specific non-prescription/OTC candidate products and brands when useful. Always assess all three domains even when no products have been pre-entered. For existing eligible basic products select KEEP rather than REVIEW solely because the ingredient list is absent. Product research is label context only, not proof of tolerance. For skin, cover the practical core slots (cleanser, AM treatment decision, moisturizer, sunscreen, PM treatment/recovery). For hair, cover wash/cleanse and conditioning/scalp-care needs where relevant. For body care, cover cleansing, moisturising and exposed-skin sunscreen/treatment needs where relevant. KEEP/REVIEW may leave suggestedProductName empty when no new product is needed; ADD/REPLACE must provide a practical candidate product/form even when Products OS has no matching item yet. Never require the owner to pre-create a product before HSAKAA can recommend what to buy. For productRecommendations, set availabilityStatus=not_checked, availabilitySummary empty and availabilitySources empty; the system separately verifies public retail availability using only the saved location and product name.',
+      'LAB-BASED SUPPLEMENT REVIEW: cite each relevant uploaded report label, date, exact measurement, unit, stated reference range, and professional instruction in the recommendation reason where available. Distinguish measured low/high from speculation and stale or contradictory evidence. Consider current supplements, diet, allergies, medicines, possible interactions, kidney/liver concerns and clinician instructions; if data is insufficient recommend review instead of a dose. Do not automatically change any supplement schedule. Do not invent repeat testing dates.',
       'For supplements, explicitly assess protein powder and creatine plus every currently configured supplement, including vitamin D3, B12 and omega-3 when present. Each should receive a clear keep/add/replace/review/review_stop outcome rather than being silently omitted. If evidence is insufficient, use review rather than inventing a need. KEEP/REVIEW/REVIEW_STOP may leave suggestedProductName empty when the current supplement itself is the subject of the decision. ADD/REPLACE must provide a practical generic form/specification (and optionally a brand/product) even when Products OS has no matching item yet, so the owner can understand what to buy. Set availabilityStatus=not_checked and leave availabilitySummary/sources empty for later public market verification. Do not recommend hormones, steroids, prescription drugs or vague booster products.',
       'Use review_stop only to tell the owner that an existing supplement may warrant stopping/review based on explicit clinician instruction, documented report evidence, owner-reported side effects/interactions, or a clearly recorded reason. review_stop never executes a stop and requires owner approval; medically prescribed items require professional review.',
       'Location is planning context for food practicality and public retail verification only. Do not infer health facts from location.',
@@ -3363,6 +3493,7 @@ export class HealthPlannerService {
       'Respect governance.autonomy. Do not silently change any domain marked approval, never or locked.',
       'MOVEMENT STRUCTURE: every day must contain morningConditioning, training and normalWalk as three distinct blocks. morningConditioning is a morning walk/run/jog session adapted to recovery and constraints. training is the separate evening resistance session; on non-lifting days use a recovery/rest session with empty exercises. normalWalk is a separate easy walk and must not be merged into the morning session.',
       'Use baseline gym timing preferences when available; otherwise morningConditioning around 07:00, evening weights around 19:00 and normalWalk around 20:30 are reasonable defaults.',
+      'GOAL-SPECIFIC GYM: read active goals and actual exercise logs first. For six pack/visible abs goals, include explicit direct core exercises by name (e.g. dead bug, side plank, reverse crunch, cable crunch only where equipment, pain and recovery permit) on 2–3 suitable nonconsecutive training days across the week; distribute upper/lower or full-body A/B sessions by configured training days, not an identical daily full-body workout. Identify primary muscles, technique cues, warm-up, sets, reps or hold seconds, RIR/RPE, rest and progression. Include separate low-impact conditioning and diet/body composition context; no spot reduction or promises. On genuine rest or pain-limited days do not force abs work; explain why. The previous seven days are planning context, not proof of completed sessions.',
       'GYM: include exact exercises, sets, rep range, RIR, RPE, rest seconds, tempo, warm-up, cardio, cooldown, progression rule and deload note. Rest days should use an empty exercises array with sets/reps not invented.',
       'Respect injury/pain/clinician/trainer constraints. If recovery or pain signals are poor, reduce workload rather than forcing progression.',
       'If a trainer program is supplied, follow its split/exercises unless an explicit safety/recovery reason requires a conservative adaptation.',
@@ -3370,15 +3501,17 @@ export class HealthPlannerService {
       'FOOD SPECIFICITY: every meal must contain exact food items and practical quantities. Never write only generic labels such as vegetables, mixed vegetables, sabzi, fruit, nuts, flour, atta, grains, protein or rice. Name the actual choice: e.g. spinach/bhindi/broccoli, whole-wheat atta/jowar flour, and brown/red/white basmati/hand-pounded/other explicit rice type. Include preparation, why it is there, and practical alternatives. Use the saved location to prefer foods that are realistically available locally. Include fruits and nuts/seeds only when they fit the plan rather than forcing them into every day.',
       'MEAL ROTATION: nutritionDiversityContext contains meals already selected elsewhere in the current rolling window. Do not repeat an entire day meal-for-meal. Keep calorie, macro and dietary constraints coherent while rotating practical food combinations, protein sources, grains, vegetables, fruit choices and preparation styles. The same exact primary-meal combination should appear no more than twice in a seven-day window and should not be repeated on consecutive days unless an explicit clinician/dietitian constraint requires it. Reusing useful staples is allowed; repeating the same full breakfast/lunch/dinner template is not.',
       'PERFORMANCE NUTRITION / SUPPLEMENTS: nutrition.performanceNutrition must contain explicit daily rows for creatine and protein powder, plus any other strategy recommendation that materially affects that day. Copy the strategy decision into action. If it is already configured/owner-approved, status=active and explain how it fits today without changing the saved dose/timing. If it is ADD/REPLACE and not configured, status=pending_approval, approvalRequired=true, state the exact form/specification to buy and how it would fit once approved, but do not invent or activate a dose. REVIEW/REVIEW_STOP uses status=review_required. If protein powder is unnecessary because exact meals already meet the protein target, use not_needed/not_needed_today and say so. Creatine and protein powder must never be silently omitted.',
-      'OWNED PRODUCT RULE: match an exact product name from supplied eligible inventory or active configured care products. Exclude expired, ordered, empty or reaction-flagged inventory products. Use the exactCareInventory catalog (including exactNames and basicCare). If eligibleForLabelDirectedRoutine is true for a basic product, missing ingredients alone are NOT a reason for REVIEW or a request to confirm ownership. Use ordinary label-directed care on unaffected skin. Use careProductResearch only as public manufacturer label evidence, not proof of tolerance or approval; an ambiguous lookup must never be used to infer a strength. Unknown treatment ingredients or actual safety concerns require review. A product name may identify its role without identifying every ingredient or variant. Prefer a simple effective routine; do not force product rotation or add purchases when suitable owned products suffice.',
+      'OWNED PRODUCT RULE: match an exact product name from supplied eligible inventory or active configured care products. Exclude expired, ordered, empty or reaction-flagged inventory products. Use the exactCareInventory catalog (including exactNames and basicCare). If eligibleForLabelDirectedRoutine is true for a basic product, missing ingredients alone are NOT a reason for REVIEW or a request to confirm ownership. Use ordinary label-directed care on unaffected skin. Use careProductResearch only as public manufacturer label evidence, not proof of tolerance or approval; an ambiguous lookup must never be used to infer a strength. Unknown treatment ingredients or actual safety concerns require review. A product name may identify its role without identifying every ingredient or variant. Prefer a simple effective routine. Account for every owned product relevant to the goal across the week: cleanser, eye caffeine, vitamin C, moisturiser, SPF, niacinamide, retinol, salicylic acid, azelaic/azeclair, body care and underarm products. Give eye care its own ordered step; choose one roll-on per day; never force all actives together. Explain holds and make a purchase suggestion only for a genuine unmet need. An azelaic derivative is not interchangeable with plain azelaic acid.',
        'CARE ROUTINES ARE THE DAILY SOURCE OF TRUTH. Give a decided executable AM/PM routine, not a menu of choices. Each step starts [OWNED] followed immediately by the exact saved product name, then a dash and the action, area and timing/quantity where supported. Never prefix steps with another number; the UI numbers them. Do not say confirm availability, if tolerated, if desired, or if previously patch-tested as an instruction to apply. Decide now: use eligible basic care, or select recovery/no active if treatment readiness is not established; [DO] is a concrete non-product action (e.g. rinse with water, rest from actives); [BUY] or [REVIEW] are separate pending decisions only when necessary. Put pending decisions in other/improvementFocus rather than replacing executable core steps when safe owned products are available. Never activate an unapproved treatment. Never invent a product or instructions for an unknown formulation.',
       'SEVEN-DAY CONTINUITY: precedingPlanDays is the prior seven calendar dates relative to each target, not a list of completed activities. actualCareLogs, actualCareExecution and recentPlanExecution provide actual observations, completed/skipped/pending tasks and feedback from the last seven completed calendar days plus today so far. Do not treat planned, skipped, pending or missing logs as product use. Group-level checklist completion is weaker evidence than a product-level applied log and is not proof of every individual product being applied. Use actual use, tolerance, symptoms, recovery, and saved product schedules to decide exactly which single product or non-product action goes in each slot. Carry forward newly generated days for future rotation; never assume they were completed. Missing logs are not an adverse reaction. Use skinTreatmentReadiness to distinguish established, untested, unknown and paused products. For established products, preserve a conservative recurring treatment cadence unless specific current evidence contraindicates it. Do not ask for the same tolerance confirmation each day. For new/unknown products choose one specific next tolerance-check or small-area test, not an indefinite blanket recovery plan. Do not infer completion from planned tests.',
       'Avoid optional alternatives in the execution plan. Explicitly decide treatment versus recovery, wash versus no wash, and movement or rest. Say what to do and what to avoid today. Only rotate active treatments when evidence supports it; do not rotate just for variety. Keep treatment changes and purchases separate from the core routine. For intimate care, give at least one tagged [DO] hygiene step or [OWNED] exact approved configured product.', 
       'SKINCARE AM: return a complete ordered routine, not generic advice. Usually cover cleansing, an evidence-suitable treatment decision, moisturising when needed, and sunscreen as the final morning step. Vitamin C or caffeine/eye treatment may be selected when supported by the owner baseline/goals/tolerance; never force them just because they are examples.',
+      'PHOTO FEEDBACK: compare latest successfully analyzed same-angle photos, date and comparison confidence with prior observations and actual symptoms/completion. Use visible changes to adjust routine conservatively; when specific evidence warrants a temporary facial active pause put [REVIEW] Evidence-based facial treatment hold: followed by the actual observation/date and reassessment condition in skincare.other. Do not diagnose or assume tolerance from photos; do not escalate treatment based on photo alone. A low-confidence or missing photo cannot invalidate an established routine.',
       'CARE PROGRESSION: assess facial skin, neck, body and scalp separately. Respect local irritation and clinician directions; do not generalize a localized rash to permanent restriction of every tolerated product. Keep irritating actives off affected skin, use a simple recovery routine when needed, and state what owner feedback is needed before gradual reintroduction. Do not start multiple actives together or increase treatment without tolerance evidence. Do not use every owned active just because it exists. Use goal-specific, optional photo comparisons and report persistent symptoms for professional review. Never infer diagnosis or attractiveness from photos.',
       'DAYWISE CARE FORMAT: every product line must contain exact owned product, amount (e.g. pea-sized, thin even layer, or label amount when unknown), application area, technique, order and supported wait/reapplication. Do not invent pump counts, strengths or prescription doses. State explicit date-specific PM treatment focus: retinol, pigmentation, repair, reset or exfoliation as appropriate. The owner reference uses Monday/Thursday retinol, Tuesday/Wednesday repair, Friday pigmentation, Saturday moisture/reset and Sunday exfoliation as a sample weekly cadence. Use it as the preferred planning structure only where the actual owned formulation, owner-approved schedule, prior tolerance and recent reactions support it. Never force that cadence or combine retinol and salicylic acid on the same night. No automatic escalation or substitution. Follow existing owner-approved schedules and verified tolerance; localized neck irritation does not automatically cancel previously tolerated facial treatments. Missing logs are not evidence of a reaction; planned use is not proof of tolerance. If no safe active is established, select recovery for facial application and identify ONE next action to establish readiness: ask once for prior use, or select a single verified new product for small-area testing on intact skin with label-directed frequency, and explicitly record the result before any facial progression. Never treat a test as a completed full-face use. Readiness evidence is supplied in skinTreatmentReadiness; use the dated rotation for established products instead of generating recovery every day. Put skip/avoid decisions in improvementFocus/other, not numbered product instructions. Current owner feedback and inventory supersede stale strategy. Never copy unowned products from an older routine. A product-level completed log without reactions or explicit owner report of routine tolerance can support continuation; never require a redundant availability confirmation. An owner-reported adverse reaction takes precedence.',
       'SKINCARE PM: the dated reference has Monday/Thursday retinol, Tuesday/Wednesday/Friday niacinamide, Saturday reset, Sunday salicylic acid. Use established eligible products and manufacturer instructions; the server applies the reference cadence where safe. Do not add azelaic acid without established formulation and stable weeks; do not assume all products are tolerated. Return the full ordered routine for that specific date. Use a deliberate weekly rotation of treatment nights versus recovery/barrier nights according to baseline, tolerance, photos and existing products. Repeat a tolerated recovery routine when appropriate; do not force active rotation or escalation. Avoid stacking irritating actives. Every step must say what to use, order, and any relevant frequency/usage note.',
       'BODY CARE: populate bodyCare every day with practical AM/PM steps such as cleansing, moisturising, exposed-body sunscreen and targeted OTC care only when supported. This is separate from intimate care.',
+      'HAIR PRODUCT COVERAGE: consider both owned Scalpe Pro anti-dandruff shampoo and Sebamed regular shampoo separately. Scalpe Pro daily-use anti-dandruff shampoo is not Scalpe Plus; use exact verified identity and bottle directions, not an invented drug strength/contact time. If recorded flakes/itch or an established owner schedule supports it and no reaction/clinician restriction exists, select anti-dandruff shampoo on appropriate wash dates (e.g. twice weekly only where suitable); select regular shampoo on other wash dates and explicit no-wash care otherwise. Do not silently ignore an owned scalp-treatment product; explain an actual reason for withholding it. Preserve any configured schedule and directions.',
       'HAIRCARE: give the exact routine for that date and explicitly state wash day/non-wash day. Include product type/step order and timing. Use configured treatments if present; do not invent prescription scalp/hair medicines.',
       'INTIMATE CARE: use only baseline notes and configured routine products. Keep guidance hygiene/routine-oriented, never request intimate photos, and escalate concerning symptoms to professional review rather than diagnosing.',
       'Use recent plan-execution comparisons, owner feedback, progress-review recommendations and healthIntelligence to adapt the next days. Repeated misses should make the plan more realistic rather than repeating the same failing structure.',
