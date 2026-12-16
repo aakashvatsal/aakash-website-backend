@@ -384,12 +384,12 @@ export class HealthPlannerController {
 
   @Post('repair-care')
   repairCare() {
-    return this.healthPlannerService.repairSavedCareWindow();
+    return this.healthPlannerService.requestSavedCareRepair();
   }
 
   @Post('repair-care/:scope')
   repairScopedCare(@Param('scope') scope: string) {
-    return this.healthPlannerService.repairSavedCareWindow(scope);
+    return this.healthPlannerService.requestSavedCareRepair(scope);
   }
 
   @Post('days/:dateKey/regenerate')

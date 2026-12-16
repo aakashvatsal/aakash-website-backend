@@ -1,3 +1,4 @@
+import { ConflictException } from '@nestjs/common';
 import {
   HEALTH_PLAN_SCHEMA,
   HEALTH_STRATEGY_SCHEMA,
@@ -678,9 +679,12 @@ describe('full window rebuild and persisted owner rotation',()=>{
     service.ownerUpdateModel={create:jest.fn().mockResolvedValue({toObject:()=>({update:'Skin routine status: face calm;'})})};
     const insertOne=jest.fn().mockResolvedValue({});service.generationJobs=()=>({insertOne});service.processGenerationJobs=jest.fn().mockResolvedValue(undefined);
     service.getIstDateKey=()=> '2026-12-16';
+    service.getWindow=async()=>({days:[]});
+    service.repairSavedCareWindow=jest.fn().mockRejectedValue(new ConflictException('busy'));
     const result=await service.createOwnerUpdate({domain:'skincare',update:'Skin routine status: face calm;',refreshPlan:false});
     expect(result.generation.queued).toBe(1);
-    expect(insertOne).toHaveBeenCalledWith(expect.objectContaining({scope:'care_rotation',reason:'owner_care_rotation'}));
+    expect(insertOne).toHaveBeenCalledWith(expect.objectContaining({scope:'care_rotation',reason:'owner_care_rotation',priority:-1,state:'queued'}));
+    expect(service.repairSavedCareWindow).toHaveBeenCalledTimes(1);
   });
 });
 
@@ -744,3 +748,53 @@ it('repairs the actual seven-day stored skincare window using the newest saved o
     const status=await s.getGenerationStatus(id);expect(status.queued).toBe(12);expect(status.running).toBe(0);expect(status.jobs[0].jobId).toBe(id);expect(status.leases[0].key).toBe('health-planner:generation-worker');expect(status.leases[0]).not.toHaveProperty('ownerToken');
   });
  });
+
+
+describe('product confirmation local repair contention',()=>{
+  function serviceForRepair(){
+    const service=Object.create(HealthPlannerService.prototype) as any;
+    service.ownerUpdateModel={create:jest.fn().mockResolvedValue({toObject:()=>({update:'Skin routine status: face calm; tolerated: The Ordinary Caffeine Solution 5% + EGCG;'})})};
+    const insertOne=jest.fn().mockResolvedValue({});service.generationJobs=()=>({insertOne});service.processGenerationJobs=jest.fn().mockResolvedValue(undefined);
+    service.getIstDateKey=()=> '2026-12-16';service.getWindow=async()=>({days:[]});
+    return {service,insertOne};
+  }
+  it('uses exactly one local repair immediately when free, without dispatching a competing job',async()=>{
+    const {service,insertOne}=serviceForRepair();
+    service.repairSavedCareWindow=jest.fn().mockResolvedValue({days:[],repair:{changedDates:['2026-12-16'],conflictDates:[]}});
+    const result=await service.createOwnerUpdate({domain:'skincare',update:'Skin routine status: face calm; tolerated: The Ordinary Caffeine Solution 5% + EGCG;',refreshPlan:false});
+    expect(result.generation).toEqual({generated:1,queued:0,dateKeys:['2026-12-16']});
+    expect(service.repairSavedCareWindow).toHaveBeenCalledTimes(1);expect(insertOne).not.toHaveBeenCalled();expect(service.processGenerationJobs).not.toHaveBeenCalled();
+    expect(result.repair.changedDates).toEqual(['2026-12-16']);
+  });
+  it('queues manual scoped repair instead of returning a 409 during a full rebuild',async()=>{
+    const {service,insertOne}=serviceForRepair();
+    service.repairSavedCareWindow=jest.fn().mockRejectedValue(new ConflictException('busy'));
+    const result=await service.requestSavedCareRepair('haircare');
+    expect(result.generation).toMatchObject({generated:0,queued:1,reason:'waiting_for_planner_lease'});
+    expect(insertOne).toHaveBeenCalledWith(expect.objectContaining({scope:'care_rotation',reason:'owner_care_rotation:haircare',priority:-1}));
+    expect(service.processGenerationJobs).toHaveBeenCalledTimes(1);
+  });
+  it('does not disguise a genuine repair error as contention',async()=>{
+    const {service,insertOne}=serviceForRepair();
+    service.repairSavedCareWindow=jest.fn().mockRejectedValue(new Error('database unavailable'));
+    await expect(service.requestSavedCareRepair('skincare')).rejects.toThrow('database unavailable');
+    expect(insertOne).not.toHaveBeenCalled();
+  });
+  it('executes queued care repair locally and retries when saved versions conflict',async()=>{
+    const {service}=serviceForRepair();
+    const job={_id:'job',dateKey:'2026-12-16',scope:'care_rotation',reason:'owner_care_rotation:haircare'};
+    const updateOne=jest.fn().mockResolvedValue({});
+    service.generationJobs=()=>({findOneAndUpdate:jest.fn().mockResolvedValue(job),updateOne});
+    service.runtimeLeases={acquire:jest.fn().mockResolvedValue({}),release:jest.fn().mockResolvedValue(undefined)};
+    service.processGenerationJobs=HealthPlannerService.prototype.processGenerationJobs.bind(service);
+    service.repairSavedCareWindow=jest.fn().mockResolvedValue({repair:{conflictDates:['2026-12-16']}});
+    service.ensureRollingWindow=jest.fn();
+    await service.processGenerationJobs();
+    expect(service.repairSavedCareWindow).toHaveBeenCalledWith('haircare');
+    expect(service.ensureRollingWindow).not.toHaveBeenCalled();
+    expect(updateOne).toHaveBeenCalledWith(expect.any(Object),{$set:expect.objectContaining({state:'queued'})});
+    service.repairSavedCareWindow.mockResolvedValue({repair:{conflictDates:[]}});
+    await service.processGenerationJobs();
+    expect(updateOne).toHaveBeenCalledWith(expect.any(Object),{$set:expect.objectContaining({state:'completed'})});
+  });
+});

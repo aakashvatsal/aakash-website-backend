@@ -940,11 +940,13 @@ export class HealthPlannerService {
 
     const saved = created.toObject();
     if (dto.domain===HealthOwnerUpdateDomain.SKINCARE && /^Skin routine status:/i.test(update)) {
-      // Keep a durable local repair request even if the browser closes or the lease is busy.
-      const now=new Date();
-      const job:GenerationJob={_id:randomUUID(),dateKey:this.getIstDateKey(),force:true,scope:'care_rotation',priority:0,state:'queued',reason:'owner_care_rotation',attempts:0,createdAt:now,updatedAt:now,nextRunAt:now};
-      try {await this.generationJobs().insertOne(job);void this.processGenerationJobs().catch(error=>this.logger.warn(`Care rotation dispatch: ${this.errorMessage(error)}`));return {...saved,generation:{generated:0,queued:1,jobIds:[job._id]}};}
-      catch(error){return {...saved,generation:{generated:0,error:`Treatment history saved; rotation queue failed: ${this.errorMessage(error)}`}};}
+      // The backend owns the repair. Never race a dispatched job against a second browser request.
+      try {
+        const result=await this.requestSavedCareRepair('skincare');
+        return {...saved, generation:result.generation, ...(result.repair ? {repair:result.repair}: {})};
+      } catch(error) {
+        return {...saved,generation:{generated:0,error:`Treatment history saved; rotation could not be applied or queued: ${this.errorMessage(error)}`}};
+      }
     }
     if (dto.refreshPlan === false) return saved;
     try {
@@ -964,7 +966,7 @@ export class HealthPlannerService {
 
   getPolicy() {
     return {
-      version: 'health-os-v3.7-exact-care-products',
+      version: 'health-os-v3.8-care-repair-contention',
       timezone: TIMEZONE,
       coverage: {
         aheadDays: DEFAULT_AHEAD_DAYS,
@@ -2347,6 +2349,22 @@ export class HealthPlannerService {
     return {today,productInventory:{products:inventoryForPlanning(products)},skincareProducts,recentOwnerUpdates,latestSkinRoutineStatus,recentCareLogs:{skincare:recentSkinLogs}};
   }
 
+  async requestSavedCareRepair(scope = 'general') {
+    if (!['general','skincare','haircare'].includes(scope)) throw new BadRequestException('Invalid care repair scope.');
+    try {
+      const result=await this.repairSavedCareWindow(scope);
+      return {...result,generation:{generated:result.repair.changedDates.length,queued:0,dateKeys:result.repair.changedDates}};
+    } catch(error) {
+      if (!(error instanceof ConflictException)) throw error;
+      const now=new Date();
+      const job:GenerationJob={_id:randomUUID(),dateKey:this.getIstDateKey(),force:true,scope:'care_rotation',priority:-1,state:'queued',reason:scope==='skincare'?'owner_care_rotation':`owner_care_rotation:${scope}`,attempts:0,createdAt:now,updatedAt:now,nextRunAt:now};
+      // Retain the request without evicting the active writer. It will reread the latest inventory/history when claimed.
+      await this.generationJobs().insertOne(job);
+      void this.processGenerationJobs().catch(e=>this.logger.warn(`Care rotation dispatch: ${this.errorMessage(e)}`));
+      return {...(await this.getWindow(DEFAULT_AHEAD_DAYS)),repair:undefined,generation:{generated:0,queued:1,jobIds:[job._id],reason:'waiting_for_planner_lease'}};
+    }
+  }
+
   async repairSavedCareWindow(scope = 'general') {
     if (!['general','skincare','haircare'].includes(scope)) throw new BadRequestException('Invalid care repair scope.');
     const lease = await this.runtimeLeases.acquire('health-planner:rolling-window', LEASE_TTL_MS, { reason: 'owner_care_repair' });
@@ -2639,7 +2657,7 @@ export class HealthPlannerService {
       try {
         const today = this.getIstDateKey();
         if(job.scope==='care_rotation') {
-          try {await this.repairSavedCareWindow('skincare');await finish('completed',{error:''});}
+          try {const scope=job.reason==='owner_care_rotation:haircare'?'haircare':job.reason==='owner_care_rotation:general'?'general':'skincare';const repaired=await this.repairSavedCareWindow(scope);if(repaired.repair.conflictDates.length){await finish('queued',{nextRunAt:new Date(Date.now()+30_000),error:'Some care dates changed during repair; retrying with fresh saved plans.'});return;}await finish('completed',{error:''});}
           catch(error){if(error instanceof ConflictException){await finish('queued',{nextRunAt:new Date(Date.now()+30_000),error:'Waiting for planner lease before applying saved treatment history.'});return;}throw error;}
           return;
         }
