@@ -516,3 +516,15 @@ describe('HealthPlannerService V2.6 storage/legacy safeguards', () => {
     ).toEqual(dateKeys);
   });
 });
+
+
+describe('owner update refresh status', () => {
+  it('returns skipped generation instead of silently returning only the saved update', async () => {
+    const service = Object.create(HealthPlannerService.prototype) as any;
+    service.ownerUpdateModel={create:jest.fn().mockResolvedValue({toObject:()=>({_id:'update'})})};
+    service.ensureRollingWindow=jest.fn().mockResolvedValue({generation:{generated:0,skipped:'another_planner_run_is_active'}});
+    const result=await service.createOwnerUpdate({domain:'skincare',update:'Use my inventory',refreshPlan:true});
+    expect(result.generation).toEqual({generated:0,skipped:'another_planner_run_is_active'});
+    expect(service.ownerUpdateModel.create).toHaveBeenCalledTimes(1);
+  });
+});

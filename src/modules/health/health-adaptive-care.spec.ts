@@ -1,4 +1,4 @@
-import { adaptiveContextHash, buildAdaptiveRequests, compactPlanningContext, carePlanningCatalog, guardOwnedCareSteps, guardCarePurchaseRecommendations, hasGymGoal, inventoryForPlanning, shouldRefreshAdaptiveDay } from './health-adaptive-care';
+import { adaptiveContextHash, buildAdaptiveRequests, compactPlanningContext, carePlanningCatalog, guardOwnedCareSteps, repairBasicCareRoutines, guardCarePurchaseRecommendations, hasGymGoal, inventoryForPlanning, shouldRefreshAdaptiveDay } from './health-adaptive-care';
 const now = new Date('2026-12-13T00:00:00Z');
 const owned = { _id: 'one', name: 'Gentle Face Cleanser', category: 'skincare', status: 'in_use', ingredients: ['known label ingredient'] };
 const setup = { baseline: { onboardingCompleted: true }, goals: [], photos: [], sourceReports: [], products: { products: [] } };
@@ -128,5 +128,36 @@ describe('real owned basic care products without INCI lists', () => {
     guardOwnedCareSteps({days:[day]},{productInventory:{products:inventoryForPlanning({products:list},now)}},now);
     // A less-specific alias overlapping an unavailable product must not bypass the block.
     expect(day.skincare.morning.map(s=>s.split(']')[0])).toEqual(['[REVIEW','[REVIEW','[OWNED']);
+  });
+});
+
+describe('repair of persisted generic care reviews', () => {
+  const list = [
+    ['CeraVe Face Wash','skincare'], ['Neutrogena Hydro Boost Gel','skincare'], ['Minimalist Light Fluid SPF 50','skincare'],
+    ['Bioderma Body Wash','skincare'], ['Minimalist Niacinamide Body Lotion','skincare'], ['WishCare Body Sunscreen SPF 50','personal_care'],
+    ['Chemist at Play Underarm Roll-on','personal_care'], ['Nivea Men Deep Impact Underarm','personal_care'], ['Minimalist Retinol 0.3%','skincare'],
+  ].map(([name,category])=>({name,category,status:'in_use',ingredients:[]}));
+  const context={productInventory:{products:inventoryForPlanning({products:list},now)}};
+  const review=(s:string)=>`[REVIEW] Confirm availability and suitability before use: ${s}`;
+  it('repairs the saved review-only routine, not the underlying workout or diet',()=>{
+    const day={training:{title:'Keep'},skincare:{morning:[review('Apply Neutrogena Hydro Boost Gel over the face'),review('Apply Minimalist Light Fluid SPF 50 generously'),review('Use CeraVe Face Wash only if oily or sweaty')],evening:[review('Cleanse with CeraVe Face Wash'),review('Use a recovery night with no retinol'),review('Apply Neutrogena Hydro Boost Gel')],other:['[REVIEW] Seek clinical assessment of the neck lesion.']},bodyCare:{morning:[review('Bathe with Bioderma Body Wash'),review('Apply Minimalist Niacinamide Body Lotion'),review('Apply WishCare Body Sunscreen SPF 50'),review('Apply Chemist at Play Underarm Roll-on; do not layer with Nivea Men Deep Impact Underarm')],evening:[review('Apply Minimalist Niacinamide Body Lotion')]}};
+    expect(repairBasicCareRoutines({days:[day]},context)).toBe(11);
+    expect(day.skincare.morning.map(x=>x.split(' - ')[0])).toEqual(['[OWNED] CeraVe Face Wash','[OWNED] Neutrogena Hydro Boost Gel','[OWNED] Minimalist Light Fluid SPF 50']);
+    expect(day.skincare.evening[1]).toContain('[DO] Recovery night');
+    expect(day.bodyCare.morning.join(' ')).toContain('[OWNED] Chemist at Play Underarm Roll-on');
+    expect(day.bodyCare.morning.join(' ')).not.toContain('[OWNED] Nivea');
+    expect(day.skincare.other[0]).toMatch(/^\[REVIEW\]/);
+    expect(day.training.title).toBe('Keep');
+    expect(repairBasicCareRoutines({days:[day]},context)).toBe(0);
+  });
+  it('does not turn unsafe, unavailable, clinical or unknown reviews into actions',()=>{
+    const day={skincare:{morning:[review('Apply CeraVe Face Wash'),review('Apply Neutrogena Hydro Boost Gel'),review('Apply Minimalist Retinol 0.3%'),review('Apply Unknown Face Wash'),'[REVIEW] Seek clinical assessment.'],evening:[]}};
+    const inventory=inventoryForPlanning({products:list.map(p=>p.name==='CeraVe Face Wash'?{...p,status:'expired'}:p.name==='Neutrogena Hydro Boost Gel'?{...p,sideEffectsObserved:['burning']}:p)},now);
+    expect(repairBasicCareRoutines({days:[day]},{productInventory:{products:inventory}})).toBe(0);
+    expect(day.skincare.morning.every(x=>x.startsWith('[REVIEW]'))).toBe(true);
+  });
+  it('respects explicit owner avoidance and keeps body sunscreen out of the face routine',()=>{
+    const day={skincare:{morning:[review('Apply CeraVe Face Wash'),review('Apply WishCare Body Sunscreen SPF 50')],evening:[]}};
+    expect(repairBasicCareRoutines({days:[day]},{...context,recentOwnerUpdates:[{update:'Do not use CeraVe Face Wash'}]})).toBe(0);
   });
 });

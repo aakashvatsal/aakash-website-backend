@@ -83,7 +83,7 @@ import {
 } from './schemas/health-source-report.schema';
 import { HealthOwnerUpdate } from './schemas/health-owner-update.schema';
 import { HealthStrategy } from './schemas/health-strategy.schema';
-import { adaptiveContextHash, buildAdaptiveRequests, carePlanningCatalog, compactPlanningContext, guardOwnedCareSteps, guardCarePurchaseRecommendations, inventoryForPlanning, shouldRefreshAdaptiveDay } from './health-adaptive-care';
+import { adaptiveContextHash, buildAdaptiveRequests, carePlanningCatalog, compactPlanningContext, guardOwnedCareSteps, repairBasicCareRoutines, guardCarePurchaseRecommendations, inventoryForPlanning, shouldRefreshAdaptiveDay } from './health-adaptive-care';
 
 const TIMEZONE = 'Asia/Kolkata';
 // `aheadDays` is the public API field name for backwards compatibility, but
@@ -880,21 +880,26 @@ export class HealthPlannerService {
       isActive: true,
     });
 
-    if (dto.refreshPlan !== false) {
-      await this.ensureRollingWindow({
+    const saved = created.toObject();
+    if (dto.refreshPlan === false) return saved;
+    try {
+      const result = await this.ensureRollingWindow({
         aheadDays: DEFAULT_AHEAD_DAYS,
         forceRefresh: true,
         refreshStale: true,
         reason: `owner_update:${dto.domain}`,
       });
+      return { ...saved, generation: result.generation };
+    } catch (error) {
+      // Feedback is already persisted. Tell the caller generation failed rather
+      // than encouraging it to submit the same update a second time.
+      return { ...saved, generation: { generated: 0, error: this.errorMessage(error) } };
     }
-
-    return created.toObject();
   }
 
   getPolicy() {
     return {
-      version: 'health-os-v2.7-adaptive-care',
+      version: 'health-os-v2.8-care-repair',
       timezone: TIMEZONE,
       coverage: {
         aheadDays: DEFAULT_AHEAD_DAYS,
@@ -2106,7 +2111,7 @@ export class HealthPlannerService {
         async (batch) => {
           // Persist a validated day immediately; a later AI failure must not lose it.
           stage = 'plan_persistence';
-          guardOwnedCareSteps(batch.data, context);
+          // Already guarded and repaired before completeness validation; do not downgrade validated steps again.
           const generatedAt = new Date();
           const supplementSchedule = this.configuredSupplementSummary(
             context.configuredSupplements,
@@ -2209,6 +2214,38 @@ export class HealthPlannerService {
     } finally {
       if (lease) await this.runtimeLeases.release(lease);
     }
+  }
+
+  async repairSavedCareWindow() {
+    const lease = await this.runtimeLeases.acquire('health-planner:rolling-window', LEASE_TTL_MS, { reason: 'owner_care_repair' });
+    if (!lease) throw new ConflictException('Another Health planner run is active. No saved routines were changed.');
+    const changedDates: string[] = [];
+    let repairedSteps = 0;
+    try {
+      const today = this.getIstDateKey();
+      const through = this.addDays(today, DEFAULT_AHEAD_DAYS - 1);
+      const [products, skincareProducts, haircareProducts, days, recentOwnerUpdates] = await Promise.all([
+        this.productsService.findHealthPlanningProducts(),
+        this.skincareService.findProducts(SkincareProductStatus.ACTIVE),
+        this.haircareService.findProducts(HaircareProductStatus.ACTIVE),
+        this.planModel.find({ dateKey: { $gte: today, $lte: through }, isActive: true, status: HealthPlanStatus.PLANNED, lockedByOwner: { $ne: true } }).sort({dateKey:1}).lean().exec(),
+        this.listOwnerUpdates(undefined,40),
+      ]);
+      const context = {productInventory: {products: inventoryForPlanning(products)}, skincareProducts, haircareProducts,recentOwnerUpdates};
+      for (const day of days) {
+        const draft = JSON.parse(JSON.stringify(day));
+        const count = repairBasicCareRoutines({days:[draft]},context);
+        if (!count) continue;
+        const saved = await this.planModel.findOneAndUpdate(
+          {dateKey:day.dateKey,isActive:true,status:HealthPlanStatus.PLANNED,lockedByOwner:{$ne:true},version:day.version},
+          {$set:{skincare:draft.skincare,bodyCare:draft.bodyCare,haircare:draft.haircare},$inc:{version:1}},
+          {new:true,runValidators:true},
+        ).exec();
+        if(saved) {changedDates.push(day.dateKey);repairedSteps+=count;}
+      }
+      if(changedDates.length) await this.healthProgressService.syncPlanTasksForDates(changedDates).catch(()=>this.logger.warn('Care repair saved; routine task synchronization needs retry.'));
+      return {...(await this.getWindow(DEFAULT_AHEAD_DAYS)), repair:{changedDates,repairedSteps,eligibleDays:days.length}};
+    } finally {await this.runtimeLeases.release(lease);}
   }
 
   async regenerateDay(dateKey: string) {
@@ -2549,7 +2586,7 @@ export class HealthPlannerService {
           }),
         });
 
-      if (fullContext) guardOwnedCareSteps(result.data, fullContext);
+      if (fullContext) { guardOwnedCareSteps(result.data, fullContext); repairBasicCareRoutines(result.data, fullContext); }
       const specificityIssues = [
         ...this.findNutritionSpecificityIssues(result.data),
         ...this.findNutritionDiversityIssues(
@@ -2601,7 +2638,7 @@ export class HealthPlannerService {
             })),
           }),
         });
-        if (fullContext) guardOwnedCareSteps(result.data, fullContext);
+        if (fullContext) { guardOwnedCareSteps(result.data, fullContext); repairBasicCareRoutines(result.data, fullContext); }
         const retryIssues = [
           ...this.findNutritionSpecificityIssues(result.data),
           ...this.findNutritionDiversityIssues(

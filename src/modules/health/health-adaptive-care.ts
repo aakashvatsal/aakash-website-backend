@@ -43,7 +43,7 @@ function stable(v: any): any {
 }
 export function adaptiveContextHash(context: Row): string {
   const fields = ['baseline','goals','governance','productInventory','configuredSupplements','skincareProducts','haircareProducts','intimateCareProducts','uploadedHealthReportEvidence','recentPhotoAnalyses','recentOwnerUpdates'];
-  return createHash('sha256').update(JSON.stringify(stable({ revision: 'owned-care-routines-v3', ...Object.fromEntries(fields.map(k => [k,context[k]])) }))).digest('hex');
+  return createHash('sha256').update(JSON.stringify(stable({ revision: 'owned-care-routines-v4', ...Object.fromEntries(fields.map(k => [k,context[k]])) }))).digest('hex');
 }
 // Allocate space before serializing. Never cut an arbitrary JSON string mid-token.
 // Preserve the clinical/owner and inventory sections ahead of historical detail.
@@ -207,7 +207,7 @@ export function guardOwnedCareSteps(plan: {days: unknown[]}, context: Row, now =
   const normalize=normalizeCare;
   const nameMatches=(step:string,name:string)=>name.length>=3 && (` ${step} `).includes(` ${name} `);
   const names=(domain:string) => {
-    const categories=domain==='bodyCare'?['personal_care']:domain==='skincare'?['skincare','personal_care']:domain==='haircare'?['haircare']:[];
+    const categories=domain==='bodyCare'?['personal_care','skincare']:domain==='skincare'?['skincare','personal_care']:domain==='haircare'?['haircare']:[];
     const candidates=inventory.filter(p=>categories.includes(p.category));
     const configured=domain==='skincare'?rows(context.skincareProducts):domain==='haircare'?rows(context.haircareProducts):domain==='intimateCare'?rows(context.intimateCareProducts):[];
     const unsafeConfigured=(p:Row)=>Boolean(p.expiresAt && +new Date(p.expiresAt)<=+now)||p.medicallyPrescribed===true||(p.patchTestRequired===true&&p.patchTestCompleted!==true);
@@ -227,9 +227,91 @@ export function guardOwnedCareSteps(plan: {days: unknown[]}, context: Row, now =
         }
         if (!/^\[OWNED\]\s+/i.test(step)) return step;
         const body=step.replace(/^\[OWNED\]\s+/i,''); const normalized=normalize(body);
-        if (blocked.some(n=>nameMatches(normalized,n))||!eligible.some(n=>nameMatches(normalized,n))) return `[REVIEW] Confirm availability and suitability before use: ${body}`;
+        const longestEligible = Math.max(0,...eligible.filter(n=>nameMatches(normalized,n)).map(n=>n.length));
+        const longestBlocked = Math.max(0,...blocked.filter(n=>nameMatches(normalized,n)).map(n=>n.length));
+        if (!longestEligible || longestBlocked >= longestEligible) return `[REVIEW] Confirm availability and suitability before use: ${body}`;
         return step;
       });
     }
   }
+}
+
+// Repair only generic ownership/label-review wrappers around a uniquely matched,
+// eligible ordinary product. Never promote a clinical review or a treatment.
+// Use a new canonical instruction, not the old conditional prose.
+export function repairBasicCareRoutines(plan: {days: unknown[]}, context: Row): number {
+  const catalog = carePlanningCatalog(context);
+  let repaired = 0;
+  const label = (p: Row) => {
+    const name = text(p.name), brand = text(p.brand), variant = text(p.variant);
+    return [brand && !normalizeCare(name).includes(normalizeCare(brand)) ? brand : '', name,
+      variant && !normalizeCare(name).includes(normalizeCare(variant)) ? variant : ''].filter(Boolean).join(' ');
+  };
+  const roleOf = (p: Row, domain: string) => careRole([p.name,p.variant,p.subCategory].map(text).join(' '), domain);
+  const mention = (body: string, name: string) => (` ${normalizeCare(body)} `).includes(` ${name} `);
+  const match = (body: string, domain: string) => {
+    const candidates = catalog.filter(p=>domain==='haircare' ? p.category==='haircare' : ['skincare','personal_care'].includes(p.category))
+      .map(p=>({p, score:Math.max(0,...aliasesFor(p).filter(n=>mention(body,n)).map(n=>n.length))})).filter(x=>x.score>0).sort((a,b)=>b.score-a.score);
+    if (!candidates.length || candidates[1]?.score===candidates[0].score) return undefined;
+    const p=candidates[0].p;
+    const configured = [...rows(context.skincareProducts),...rows(context.haircareProducts)];
+    if (configured.some(c=>aliasesFor(c).some(n=>mention(label(p),n)) && (c.medicallyPrescribed===true || (c.patchTestRequired===true && c.patchTestCompleted!==true) || (c.expiresAt && +new Date(c.expiresAt)<=Date.now())))) return undefined;
+    return p.basicCare && p.eligibleForLabelDirectedRoutine ? p : undefined;
+  };
+  const genericReview = /^\[REVIEW\]\s+(?:Confirm availability and suitability before use:\s*|Confirm the exact .+? variant before applying(?: it)?[^;]*;\s*)/i;
+  const specificConcern = /\b(?:allerg\w*|contraindicat\w*|previous reaction|reported (?:burning|stinging|rash|reaction)|caused (?:burning|rash|irritation)|stop using|do not use|avoid using|discontinue|prescri\w*|patch.test required)\b/i;
+  const advice = (role: string|undefined, domain: string, field: string) => {
+    if (role==='face_cleanser' && domain==='skincare') return 'Gently cleanse facial skin with lukewarm water and pat dry; avoid irritated areas.';
+    if (role==='body_cleanser' && domain==='bodyCare') return 'Gently cleanse the body with lukewarm water; do not scrub irritated areas.';
+    if (role==='moisturizer' && domain==='skincare') return 'Moisturise unaffected facial skin with an even layer after cleansing.';
+    if (role==='moisturizer' && domain==='bodyCare') return 'Moisturise intact, unaffected body skin after cleansing.';
+    if (role==='sunscreen' && field==='morning') return `Apply to unaffected exposed ${domain==='skincare'?'facial':'body'} skin as the final morning step; follow the label for reapplication.`;
+    if (role==='underarm' && domain==='bodyCare' && field==='morning') return 'Apply to clean, dry, intact underarms; do not layer with another underarm product.';
+    if (role==='shampoo' && domain==='haircare') return 'Wash the scalp according to the label and rinse thoroughly.';
+    if (role==='conditioner' && domain==='haircare') return 'Apply to hair lengths according to the label and rinse as directed.';
+    return undefined;
+  };
+  for (const raw of plan.days) {
+    const day=record(raw);
+    for (const [domain,fields] of [['skincare',['morning','evening']],['bodyCare',['morning','evening']],['haircare',['routine']]] as const) {
+      const routine=record(day[domain]);
+      for (const field of fields) {
+        if (!Array.isArray(routine[field])) continue;
+        const steps: string[]=routine[field];
+        const seen = new Set<string>();
+        for (const step of steps) if (/^\[OWNED\]/i.test(step)) { const p=match(step,domain); if(p) seen.add(roleOf(p,domain)??''); }
+        routine[field]=steps.flatMap(step=>{
+          if(typeof step!=='string') return [step];
+          if(domain==='skincare' && /^\[OWNED\]/i.test(step) && /\b(?:retinol|vitamin c|salicylic acid|azelaic acid|niacinamide serum)\b/i.test(step) && /\bif (?:already|previously|patch.tested|tolerated)\b/i.test(step)) {
+            repaired++;
+            return ['[REVIEW] Active treatment remains on hold until its documented tolerance is established: '+step.replace(/^\[OWNED\]\s*/i,'')];
+          }
+          const body=step.replace(genericReview,'');
+          if(body===step || specificConcern.test(body)) return [step];
+          // A recovery decision is executable; it is not an instruction to use a product.
+          if(domain==='skincare' && field==='evening' && /^(?:use (?:this as )?a recovery|recovery night)/i.test(body) && !steps.some(x=>/^\[OWNED\]/i.test(x) && /retinol|salicylic|azelaic|vitamin c|niacinamide serum/i.test(x))) {
+            repaired++; return ['[DO] Recovery night: do not apply facial active treatments tonight.'];
+          }
+          if (/^(?:keep|avoid|leave|stop|hold|skip|do not|seek|report|review)\b/i.test(body)) return [step];
+          const p=match(step.split(/;\s*(?:do not layer|avoid layering|do not combine)/i)[0],domain); if(!p) return [step];
+          const role=roleOf(p,domain); const instruction=advice(role,domain,field);
+          if (!instruction || (domain==='haircare' && routine.washDay!==true)) return [step];
+          // Explicit body-labelled products never become face products and vice versa.
+          const identity=normalizeCare([p.name,p.variant,p.subCategory].map(text).join(' '));
+          if ((domain==='skincare' && /\b(body|underarm)\b/.test(identity)) || (domain==='bodyCare' && /\b(face|facial)\b/.test(identity))) return [step];
+          // Respect explicit avoidance of this product elsewhere in the stored day.
+          const caution=[...steps,...(Array.isArray(routine.other)?routine.other:[]),text(routine.improvementFocus),...rows(context.recentOwnerUpdates).map(u=>text(u.update))].some(x=>typeof x==='string' && specificConcern.test(x) && aliasesFor(p).some(n=>mention(x,n)));
+          if(caution) return [step];
+          if(seen.has(role??'')) { repaired++; return []; }
+          seen.add(role??''); repaired++; return [`[OWNED] ${label(p)} - ${instruction}`];
+        });
+        // Keep cleansing first, moisturiser before sunscreen. Do not reorder treatments
+        // relative to each other; sunscreen must always be the last AM product.
+        const rank=(step:string)=>{if(!/^\[OWNED\]/i.test(step))return 2;const p=match(step,domain);const role=p&&roleOf(p,domain);return role==='face_cleanser'||role==='body_cleanser'||role==='shampoo'?0:role==='sunscreen'?5:role==='moisturizer'||role==='conditioner'?3:role==='underarm'?4:1;};
+        // Only reorder repaired slots, not untouched schedules.
+        if(JSON.stringify(routine[field])!==JSON.stringify(steps)) routine[field].sort((a:string,b:string)=>rank(a)-rank(b));
+      }
+    }
+  }
+  return repaired;
 }

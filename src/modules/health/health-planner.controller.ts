@@ -364,6 +364,11 @@ export class HealthPlannerController {
     return this.healthPlannerService.createOwnerUpdate(dto);
   }
 
+  @Post('repair-care')
+  repairCare() {
+    return this.healthPlannerService.repairSavedCareWindow();
+  }
+
   @Post('days/:dateKey/regenerate')
   regenerateDay(@Param('dateKey') dateKey: string) {
     return this.healthPlannerService.regenerateDay(dateKey);
