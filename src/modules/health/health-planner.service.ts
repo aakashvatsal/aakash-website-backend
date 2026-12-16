@@ -930,7 +930,7 @@ export class HealthPlannerService {
 
   getPolicy() {
     return {
-      version: 'health-os-v3.1-scoped-regeneration',
+      version: 'health-os-v3.2-treatment-identity',
       timezone: TIMEZONE,
       coverage: {
         aheadDays: DEFAULT_AHEAD_DAYS,

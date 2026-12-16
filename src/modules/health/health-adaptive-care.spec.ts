@@ -213,8 +213,9 @@ describe('day-specific treatment readiness and PDF rotation',()=>{
   it('never equates ownership or a planned/skipped application with actual tolerance',()=>{
     const d=day('2026-12-14');
     applySkinTreatmentRotation({days:[d]},{...baseline,recentCareLogs:{skincare:[{routineItems:[{productName:'Minimalist Retinol 0.3%',applicationAreas:['face'],status:'skipped',reactions:['none']}]}]}});
-    expect(d.skincare.evening).toHaveLength(2);
-    expect(d.skincare.other.join(' ')).toContain('no confirmed facial tolerance');
+    expect(d.skincare.evening.filter(x=>x.startsWith('[OWNED]'))).toHaveLength(2);
+    expect(d.skincare.evening.join(' ')).toContain('Small-area tolerance test');
+    expect(d.skincare.other.join(' ')).toContain('Reference PM target:');
   });
   it('accepts a recorded facial applied log with explicit no-reaction outcome',()=>{
     const d=day('2026-12-14');
@@ -252,6 +253,44 @@ describe('day-specific treatment readiness and PDF rotation',()=>{
     for(const x of prior)x.skincare.evening.splice(1,0,'[OWNED] Minimalist Retinol 0.3% - thin layer');
     applySkinTreatmentRotation({days:[e]},{...ctx,today:'2026-12-17',precedingPlanDays:prior});
     expect(e.skincare.evening[1]).toContain('Retinol 0.3%');
+  });
+  it('accepts duplicated strength metadata and old expanded history aliases without duplicating the name',()=>{
+    const d=day('2026-12-16');
+    const duplicate=inventoryForPlanning({products:products.map(p=>p.name.includes('Niacinamide')?{...p,variant:'10%'}:p)},now);
+    const history=tolerated.replace('Minimalist Niacinamide 10%,','Minimalist Niacinamide 10% 10%,');
+    const context={...ctx,productInventory:{products:duplicate},recentOwnerUpdates:[{domain:'skincare',update:history}]};
+    expect(skinTreatmentReadiness(context).find(p=>p.role==='niacinamide')?.state).toBe('tolerated');
+    applySkinTreatmentRotation({days:[d]},context);
+    expect(d.skincare.evening[1]).toContain('Minimalist Niacinamide 10% - Apply 2–3 drops');
+    expect(d.skincare.evening.join(' ')).not.toContain('10% 10%');
+  });
+  it('accepts the exact strength in a separate field but refuses a conflicting strength',()=>{
+    const inv=(name:string,variant:string)=>inventoryForPlanning({products:[{...owned,name,variant,ingredients:[]}]},now);
+    expect(skinTreatmentReadiness({...ctx,productInventory:{products:inv('Minimalist Niacinamide','10%')}})[0].state).toBe('tolerated');
+    expect(skinTreatmentReadiness({...ctx,productInventory:{products:inv('Minimalist Niacinamide 10%','5%')}})[0].reference).toBeUndefined();
+  });
+  it('replaces a stale generic readiness review after actual tolerance is recorded but keeps the clinical warning',()=>{
+    const d=day('2026-12-16');
+    d.skincare.other=['[REVIEW] For the next treatment-readiness step, report whether Minimalist Niacinamide 10% has previously been used on the face without irritation; do not start facial serum until that history is reviewed.','[REVIEW] Seek assessment if the neck rash persists.'];
+    applySkinTreatmentRotation({days:[d]},ctx);
+    expect(d.skincare.evening[1]).toContain('Niacinamide 10%');
+    expect(d.skincare.other.join(' ')).not.toContain('report whether');
+    expect(d.skincare.other.join(' ')).toContain('Seek assessment');
+    expect(applySkinTreatmentRotation({days:[d]},ctx)).toBe(0);
+  });
+  it('shows distinct intended PM targets and actionable small-area testing when no tolerance is documented',()=>{
+    const dates=['2026-12-16','2026-12-17','2026-12-18','2026-12-19','2026-12-20','2026-12-21','2026-12-22'];
+    const days=dates.map(day);applySkinTreatmentRotation({days},{...baseline,today:dates[0]});
+    expect(days[0].skincare.other.join(' ')).toContain('Reference PM target: Minimalist Niacinamide 10%');
+    expect(days[1].skincare.other.join(' ')).toContain('Reference PM target: Minimalist Retinol 0.3%');
+    expect(days[4].skincare.other.join(' ')).toContain('Reference PM target: Minimalist Salicylic Acid 2%');
+    for(const d of days){expect(d.skincare.evening.filter(x=>x.startsWith('[OWNED]'))).toHaveLength(2);expect(d.skincare.evening.join(' ')).toContain('Small-area tolerance test: Minimalist Niacinamide 10%');}
+  });
+  it('recreates all seven intended evening slots after truthful history is present, with prior saved dates counted',()=>{
+    const dates=['2026-12-16','2026-12-17','2026-12-18','2026-12-19','2026-12-20','2026-12-21','2026-12-22'];
+    const precedingPlanDays:ReturnType<typeof day>[]=[];
+    const expected=['Niacinamide 10%','Retinol 0.3%','Niacinamide 10%',null,'Salicylic Acid 2%','Retinol 0.3%','Niacinamide 10%'];
+    dates.forEach((date,i)=>{const d=day(date);applySkinTreatmentRotation({days:[d]},{...ctx,today:dates[0],precedingPlanDays});if(expected[i])expect(d.skincare.evening[1]).toContain(expected[i]);else expect(d.skincare.evening).toHaveLength(2);precedingPlanDays.push(d);});
   });
   it('replaces vague facial basic amounts with explicit practical guidance and remains idempotent',()=>{
     const d=day('2026-12-14');d.skincare.morning=['[OWNED] CeraVe Face Wash - use a label amount to cleanse.','[OWNED] Neutrogena Hydro Boost Gel - apply a thin layer.','[OWNED] Minimalist Light Fluid SPF 50 - apply a generous even layer.'];
