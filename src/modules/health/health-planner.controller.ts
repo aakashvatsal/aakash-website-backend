@@ -239,6 +239,9 @@ export class HealthPlannerController {
   @Post('generation-jobs/days/:dateKey/scope/:scope')
   queueScopedDay(@Param('dateKey') dateKey: string, @Param('scope') scope: string) { return this.healthPlannerService.queueGeneration(dateKey, true, scope); }
 
+  @Get('generation-jobs/status')
+  getGenerationStatus(@Query('ids') ids?: string) { return this.healthPlannerService.getGenerationStatus(ids); }
+
   @Get('generation-jobs/:id')
   getGenerationJob(@Param('id') id: string) { return this.healthPlannerService.getGenerationJob(id); }
 

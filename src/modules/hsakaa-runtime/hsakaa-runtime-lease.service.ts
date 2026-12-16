@@ -70,6 +70,20 @@ export class HsakaaRuntimeLeaseService {
     }
   }
 
+  // Renew only the current, unexpired owner's lease. Never revive a lost lease.
+  async renew(handle: RuntimeLeaseHandle, ttlMs: number): Promise<boolean> {
+    const now = new Date();
+    const expiresAt = new Date(+now + Math.max(ttlMs, 10_000));
+    const result = await this.leaseModel.updateOne({key: handle.key, ownerToken: handle.ownerToken, expiresAt: {$gt: now}}, {$set: {expiresAt}}).exec();
+    if (!result.matchedCount) return false;
+    handle.expiresAt = expiresAt;
+    return true;
+  }
+
+  async isHeld(handle: RuntimeLeaseHandle): Promise<boolean> {
+    return Boolean(await this.leaseModel.exists({key:handle.key,ownerToken:handle.ownerToken,expiresAt:{$gt:new Date()}}).exec());
+  }
+
   async release(handle: RuntimeLeaseHandle): Promise<void> {
     try {
       await this.leaseModel

@@ -420,3 +420,40 @@ describe('production-shaped saved tolerance report and stale routines',()=>{
     expect(d.skincare.morning[1]).toContain('Vitamin C 10%');
   });
 });
+
+ it('removes the exact stale niacinamide-test review from Sunday while explaining an unidentified salicylic label',()=>{
+  const names=['CeraVe Face Wash','Neutrogena Hydro Boost Gel','Minimalist Light Fluid SPF 50','Minimalist Vitamin C 10%','Minimalist Niacinamide 10%','Minimalist Salicylic Acid'];
+  const context={today:'2026-12-16',productInventory:{products:inventoryForPlanning({products:names.map(name=>({...owned,name,ingredients:[]}))},now)},latestSkinRoutineStatus:{domain:'skincare',update:'Skin routine status: face calm; tolerated: Minimalist Vitamin C 10%, Minimalist Niacinamide 10%, Minimalist Salicylic Acid; untested: ; paused: ; stable: 4+ weeks'}};
+  const d={dateKey:'2026-12-20',skincare:{morning:['[OWNED] CeraVe Face Wash - cleanse','[OWNED] Neutrogena Hydro Boost Gel - moisturise','[OWNED] Minimalist Light Fluid SPF 50 - sunscreen'],evening:['[OWNED] CeraVe Face Wash - cleanse','[OWNED] Neutrogena Hydro Boost Gel - moisturise'],improvementFocus:'Follow routine.',other:['[REVIEW] Record whether the niacinamide test was actually performed and any reaction before considering facial use; earlier planned tests do not establish completion.','[REVIEW] Seek assessment if the neck rash persists.']}};
+  applySkinTreatmentRotation({days:[d]},context);
+  expect(d.skincare.other.join(' ')).not.toContain('niacinamide test was actually performed');
+  expect(d.skincare.other.join(' ')).toContain('exact formulation or directions missing');
+  expect(d.skincare.other.join(' ')).toContain('neck rash');
+  expect(d.skincare.morning[1]).toContain('Vitamin C');
+  expect(d.skincare.evening.join(' ')).not.toContain('[OWNED] Minimalist Salicylic Acid');
+ });
+
+describe('exact eye and acid product labels in the existing rotation',()=>{
+ const make=(dateKey:string)=>({dateKey,skincare:{morning:['[OWNED] CeraVe Face Wash - cleanse','[OWNED] Neutrogena Hydro Boost Gel - moisturise','[OWNED] Minimalist Light Fluid SPF 50 - sunscreen'],evening:['[OWNED] CeraVe Face Wash - cleanse','[OWNED] Neutrogena Hydro Boost Gel - moisturise'],improvementFocus:'Follow routine.',other:[] as string[]}});
+ const names=['The Ordinary Caffeine Solution 5% + EGCG Under Eye Serum','Minimalist Salicylic Acid 2%','Minimalist Azeclair 17% + Propolis','Minimalist Niacinamide 10%'];
+ const inventory=inventoryForPlanning({products:names.map(name=>({...owned,name,ingredients:[]}))},now);
+ const ctx={today:'2026-12-16',productInventory:{products:inventory},latestSkinRoutineStatus:{domain:'skincare',update:`Skin routine status: face calm; tolerated: ${names.join(', ')}; untested: ; paused: ; stable: 4+ weeks`}};
+ it('schedules the exact eye serum before face treatment, Azeclair Friday and salicylic Sunday without AI research',()=>{
+  const friday=make('2026-12-18'),sunday=make('2026-12-20');
+  applySkinTreatmentRotation({days:[friday,sunday]},ctx);
+  for(const d of [friday,sunday]){
+   expect(d.skincare.morning[1]).toContain('Caffeine Solution 5% + EGCG');
+   expect(d.skincare.evening[1]).toContain('Caffeine Solution 5% + EGCG');
+   expect(d.skincare.evening.at(-1)).toContain('Hydro Boost');
+  }
+  expect(friday.skincare.evening[2]).toContain('Azeclair 17% + Propolis');
+  expect(sunday.skincare.evening[2]).toContain('Salicylic Acid 2%');
+ });
+ it('does not conflate Azeclair with plain azelaic acid or transfer unknown eye tolerance',()=>{
+  const d=make('2026-12-18');
+  const changed={...ctx,productInventory:{products:inventoryForPlanning({products:[{...owned,name:'Minimalist Azelaic Acid 17%',ingredients:[]},{...owned,name:names[0],ingredients:[]}]},now)},latestSkinRoutineStatus:{domain:'skincare',update:'Skin routine status: face calm; tolerated: Minimalist Azelaic Acid 17%; untested: ; paused: ; stable: 4+ weeks'}};
+  applySkinTreatmentRotation({days:[d]},changed);
+  expect(d.skincare.evening.join(' ')).not.toContain('[OWNED] Minimalist Azelaic Acid');
+  expect(d.skincare.morning.join(' ')).not.toContain('[OWNED] The Ordinary');
+ });
+});

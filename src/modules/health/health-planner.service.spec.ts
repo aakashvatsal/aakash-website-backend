@@ -710,3 +710,37 @@ it('repairs the actual seven-day stored skincare window using the newest saved o
   expect(findOneAndUpdate.mock.calls.every(([,patch])=>Object.keys(patch.$set).every(k=>['skincare','bodyCare'].includes(k)))).toBe(true);
   expect(days.every(d=>d.training.title==='unchanged')).toBe(true);
 });
+
+ describe('observable queue and renewable leases',()=>{
+  it('renews an active lease and stops heartbeat after release',async()=>{
+    jest.useFakeTimers();
+    try{
+      const service=Object.create(HealthPlannerService.prototype) as any;
+      service.runtimeLeases={renew:jest.fn().mockResolvedValue(true),isHeld:jest.fn().mockResolvedValue(true)};
+      service.logger={warn:jest.fn()};const tick=jest.fn().mockResolvedValue(undefined);
+      const lease={key:'health-planner:generation-worker'};
+      const heartbeat=service.keepHealthLease(lease,120000,tick);
+      await jest.advanceTimersByTimeAsync(25000);
+      expect(service.runtimeLeases.renew).toHaveBeenCalledWith(lease,120000);expect(tick).toHaveBeenCalledTimes(1);
+      await heartbeat.assert();heartbeat.stop();await jest.advanceTimersByTimeAsync(50000);expect(tick).toHaveBeenCalledTimes(1);
+    }finally{jest.useRealTimers();}
+  });
+  it('rejects a lost lease before persistence',async()=>{
+    const service=Object.create(HealthPlannerService.prototype) as any;service.runtimeLeases={isHeld:jest.fn().mockResolvedValue(false)};
+    const h=service.keepHealthLease({key:'rolling'},120000);try{await expect(h.assert()).rejects.toThrow('lease expired');}finally{h.stop();}
+  });
+  it('reuses a queued day rather than generating another duplicate on repeated click',async()=>{
+    const s=Object.create(HealthPlannerService.prototype) as any;
+    s.getWindow=async()=>({setup:{planReady:true},coverage:{today:'2026-12-16',throughDateKey:'2026-12-22'},days:[{dateKey:'2026-12-16',status:'planned'}]});
+    const insertOne=jest.fn();s.generationJobs=()=>({findOne:async()=>({_id:'existing-job',state:'queued'}),insertOne});s.processGenerationJobs=async()=>undefined;
+    const result=await s.queueGeneration('2026-12-16',true,'skincare');expect(result.jobId).toBe('existing-job');expect(insertOne).not.toHaveBeenCalled();
+  });
+  it('reports a queued rebuild with zero running jobs and an active old worker lease',async()=>{
+    const s=Object.create(HealthPlannerService.prototype) as any;s.getIstDateKey=()=> '2026-12-16';
+    const id='ae84bea9-e862-4e1f-b0a9-b74c05104042';const job={_id:id,dateKey:'2026-12-16',state:'queued',scope:'general'};
+    const cursor={toArray:async()=>[job],sort:()=>cursor,limit:()=>cursor,next:async()=>job};
+    s.generationJobs=()=>({find:()=>cursor,countDocuments:async(q:any)=>q.state==='queued'?12:0});
+    s.runtimeLeases={getActiveLeases:async()=>[{key:'health-planner:generation-worker',acquiredAt:new Date(),expiresAt:new Date(Date.now()+35*60000),ownerToken:'private'}]};
+    const status=await s.getGenerationStatus(id);expect(status.queued).toBe(12);expect(status.running).toBe(0);expect(status.jobs[0].jobId).toBe(id);expect(status.leases[0].key).toBe('health-planner:generation-worker');expect(status.leases[0]).not.toHaveProperty('ownerToken');
+  });
+ });

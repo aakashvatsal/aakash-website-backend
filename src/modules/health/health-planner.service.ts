@@ -92,7 +92,8 @@ const TIMEZONE = 'Asia/Kolkata';
 const DEFAULT_AHEAD_DAYS = 7;
 const MAX_AHEAD_DAYS = 14;
 const PREFILL_AHEAD_DAYS = 8;
-const JOB_LEASE_MS = 35 * 60 * 1000;
+const JOB_LEASE_MS = 120_000;
+const HEALTH_HEARTBEAT_MS = 25_000;
 // Each page owns a disjoint set of persisted fields. Skincare includes body care.
 export const HEALTH_REGENERATION_FIELDS = {
   general: [], gym: ['morningConditioning', 'training', 'normalWalk', 'stepsTarget', 'recoveryMode'],
@@ -115,9 +116,9 @@ type GenerationJob = {
   _id: string; dateKey: string; force: boolean; priority: number;
   state: 'queued' | 'running' | 'completed' | 'failed'; reason: string;
   createdAt: Date; updatedAt: Date; nextRunAt: Date; attempts: number;
-  error?: string; savedVersion?: number; runToken?: string; scope?: string;
+  error?: string; savedVersion?: number; runToken?: string; scope?: string; startedAt?: Date; stage?: string;
 };
-const LEASE_TTL_MS = 30 * 60 * 1000;
+const LEASE_TTL_MS = 120_000;
 const STRATEGY_LEASE_TTL_MS = 6 * 60 * 1000;
 const STRATEGY_CONCURRENT_WAIT_MS = 45 * 1000;
 const STRATEGY_CONCURRENT_POLL_MS = 1500;
@@ -728,6 +729,7 @@ type EnsureOptions = {
   onlyDateKey?: string;
   scope?: string;
   reason: string;
+  onStage?: (stage: string) => Promise<unknown>;
 };
 
 export function isCurrentHealthPlanDayShape(value: unknown): boolean {
@@ -823,7 +825,32 @@ export class HealthPlannerService {
     private readonly runtimeLeases: HsakaaRuntimeLeaseService,
   ) {}
 
+  private keepHealthLease(lease: RuntimeLeaseHandle, ttlMs: number, heartbeat?: () => Promise<unknown>) {
+    let lost = false;
+    let renewing = false;
+    const timer = setInterval(() => {
+      if (renewing || lost) return;
+      renewing = true;
+      void (async () => {
+        try {
+          if (!(await this.runtimeLeases.renew(lease, ttlMs))) { lost = true; return; }
+          if (heartbeat) await heartbeat();
+        } catch (error) {
+          this.logger.warn(`Health lease heartbeat failed (${lease.key}): ${this.errorMessage(error)}`);
+        } finally { renewing = false; }
+      })();
+    }, HEALTH_HEARTBEAT_MS);
+    timer.unref?.();
+    return {
+      stop: () => clearInterval(timer),
+      assert: async () => {
+        if (lost || (typeof this.runtimeLeases.isHeld === 'function' && !(await this.runtimeLeases.isHeld(lease)))) throw new ConflictException('Health planner lease expired; the job must be retried.');
+      },
+    };
+  }
+
   onApplicationBootstrap() {
+    void this.processGenerationJobs().catch(error => this.logger.warn(`Initial Health worker: ${this.errorMessage(error)}`));
     void this.repairCoverageCron().catch(error => this.logger.warn(`Initial Health coverage check: ${this.errorMessage(error)}`));
   }
 
@@ -937,7 +964,7 @@ export class HealthPlannerService {
 
   getPolicy() {
     return {
-      version: 'health-os-v3.5-authoritative-care',
+      version: 'health-os-v3.7-exact-care-products',
       timezone: TIMEZONE,
       coverage: {
         aheadDays: DEFAULT_AHEAD_DAYS,
@@ -2075,6 +2102,7 @@ export class HealthPlannerService {
 
   async ensureRollingWindow(options: EnsureOptions) {
     let lease: RuntimeLeaseHandle | null = null;
+    let heartbeat: ReturnType<HealthPlannerService['keepHealthLease']> | undefined;
     let stage = 'setup';
     const persistedDates: string[] = [];
     try {
@@ -2102,6 +2130,7 @@ export class HealthPlannerService {
           },
         };
 
+      heartbeat = this.keepHealthLease(lease, LEASE_TTL_MS);
       stage = 'load_existing_days';
       const today = this.getIstDateKey();
       const expectedDateKeys = this.buildDateKeys(today, safeAheadDays);
@@ -2120,6 +2149,7 @@ export class HealthPlannerService {
         return { ...(await this.getWindow(safeAheadDays)), generation: { generated: 0, reason: options.reason } };
       }
       stage = 'planning_context';
+      await options.onStage?.(stage);
       const context = await this.buildPlanningContext();
       const contextJson = compactPlanningContext(context, PLANNING_CONTEXT_MAX_CHARS);
       const contextHash = this.hash(contextJson);
@@ -2150,13 +2180,17 @@ export class HealthPlannerService {
           generation: { generated: 0, reason: options.reason, contextHash },
         };
 
+      stage = 'product_labels';
+      await options.onStage?.(stage);
       await this.enrichOwnedCareLabels(context);
       let strategy = setup.strategy;
       if (!strategy && (!options.scope || options.scope === 'general')) {
         stage = 'strategy';
+        await options.onStage?.(stage);
         strategy = await this.generateStrategy(false, context);
       }
       stage = 'plan_generation';
+      await options.onStage?.(stage);
       if (options.scope && options.scope !== 'general') {
         for (const dateKey of targetDateKeys) {
           const current = existingByDate.get(dateKey);
@@ -2170,6 +2204,8 @@ export class HealthPlannerService {
             guardOwnedCareSteps({days:[draft]},updatedContext);repairBasicCareRoutines({days:[draft]},updatedContext);formatDailyCareInstructions({days:[draft]},updatedContext);applySkinTreatmentRotation({days:[draft]},updatedContext);
             Object.assign(patch,scopedHealthPatch('skincare',draft));
           }
+          await options.onStage?.('plan_persistence');
+          await heartbeat.assert();
           const saved = await this.planModel.findOneAndUpdate(
             {dateKey, isActive:true, status:HealthPlanStatus.PLANNED, lockedByOwner:{$ne:true}, version:current.version},
             {$set:{...scopedHealthPatch(options.scope,patch), generationReason:options.reason, generatedAt:new Date()}, $inc:{version:1}},
@@ -2185,6 +2221,7 @@ export class HealthPlannerService {
         async (batch) => {
           // Persist a validated day immediately; a later AI failure must not lose it.
           stage = 'plan_persistence';
+          await options.onStage?.(stage);
           // Already guarded and repaired before completeness validation; do not downgrade validated steps again.
           const generatedAt = new Date();
           const supplementSchedule = this.configuredSupplementSummary(
@@ -2202,6 +2239,7 @@ export class HealthPlannerService {
               const current = existingByDate.get(dateKey);
               if (current?.lockedByOwner) return null;
               const generationMeta = batch;
+              await heartbeat!.assert();
               const saved = await this.planModel
                 .findOneAndUpdate(
                   current ? { dateKey, isActive: true, lockedByOwner: { $ne: true }, status: HealthPlanStatus.PLANNED, version: current.version } : { dateKey, isActive: { $ne: true }, lockedByOwner: { $ne: true }, status: { $nin: [HealthPlanStatus.COMPLETED, HealthPlanStatus.SKIPPED] } },
@@ -2290,6 +2328,7 @@ export class HealthPlannerService {
             },
       );
     } finally {
+      heartbeat?.stop();
       if (lease) await this.runtimeLeases.release(lease);
     }
   }
@@ -2312,6 +2351,7 @@ export class HealthPlannerService {
     if (!['general','skincare','haircare'].includes(scope)) throw new BadRequestException('Invalid care repair scope.');
     const lease = await this.runtimeLeases.acquire('health-planner:rolling-window', LEASE_TTL_MS, { reason: 'owner_care_repair' });
     if (!lease) throw new ConflictException('Another Health planner run is active. No saved routines were changed.');
+    const heartbeat = this.keepHealthLease(lease, LEASE_TTL_MS);
     const changedDates: string[] = [];
     let repairedSteps = 0;
     const conflictDates:string[]=[];
@@ -2343,6 +2383,7 @@ export class HealthPlannerService {
         const repairFields = scope === 'general' ? ['skincare','bodyCare','haircare'] : healthRegenerationFields(scope);
         const patch = Object.fromEntries(repairFields.filter(key=>JSON.stringify(draft[key])!==JSON.stringify((day as unknown as Record<string,unknown>)[key])).map(key=>[key,draft[key]]));
         if (!count || !Object.keys(patch).length) {context.precedingPlanDays.push(day);continue;}
+        await heartbeat.assert();
         const saved = await this.planModel.findOneAndUpdate(
           {dateKey:day.dateKey,isActive:true,status:HealthPlanStatus.PLANNED,lockedByOwner:{$ne:true},version:day.version},
           {$set:patch,$inc:{version:1}},
@@ -2352,7 +2393,7 @@ export class HealthPlannerService {
       }
       if(changedDates.length) await this.healthProgressService.syncPlanTasksForDates(changedDates).catch(()=>this.logger.warn('Care repair saved; routine task synchronization needs retry.'));
       return {...(await this.getWindow(DEFAULT_AHEAD_DAYS)), repair:{changedDates,repairedSteps,eligibleDays:days.length,conflictDates,skinReadiness:skinTreatmentReadiness(context).map(({name,role,state,reportedTolerance,blockReason})=>({name,role,state,reportedTolerance,blockReason}))}};
-    } finally {await this.runtimeLeases.release(lease);}
+    } finally {heartbeat.stop();await this.runtimeLeases.release(lease);}
   }
 
   async regenerateDay(dateKey: string) {
@@ -2526,6 +2567,8 @@ export class HealthPlannerService {
     const current = window.days.find(day => day.dateKey === target);
     if (scope !== 'general' && !current) throw new BadRequestException('Generate the missing full day in AI Plan first.');
     if (force && current && (current.lockedByOwner || current.status !== HealthPlanStatus.PLANNED)) throw new ConflictException('This day is completed, skipped or owner-locked.');
+    const active = await this.generationJobs().findOne({dateKey:target,force,scope,state:{$in:['queued','running']}});
+    if(active) { void this.processGenerationJobs().catch(error=>this.logger.warn(`Health job dispatch: ${this.errorMessage(error)}`)); return {jobId:active._id,state:active.state,scope}; }
     const now = new Date();
     const job: GenerationJob = { _id: randomUUID(), dateKey: target, force, scope, priority: force ? 2 : 0, state: 'queued', reason: force ? 'owner_day_regenerate' : 'owner_ensure', attempts: 0, createdAt: now, updatedAt: now, nextRunAt: now };
     await this.generationJobs().insertOne(job);
@@ -2546,7 +2589,7 @@ export class HealthPlannerService {
     for(const dateKey of ordered) {
       const existing=await this.generationJobs().findOne({dateKey,force:true,scope:'general',state:{$in:['queued','running']}});
       if(existing){jobs.push({jobId:existing._id,dateKey,state:existing.state});continue;}
-      const job:GenerationJob={_id:randomUUID(),dateKey,force:true,scope:'general',priority:missing.has(dateKey)?0:2,state:'queued',reason:'owner_full_rebuild',attempts:0,createdAt:now,updatedAt:now,nextRunAt:now};
+      const job:GenerationJob={_id:randomUUID(),dateKey,force:true,scope:'general',priority:missing.has(dateKey)?0:1,state:'queued',reason:'owner_full_rebuild',attempts:0,createdAt:now,updatedAt:now,nextRunAt:now};
       await this.generationJobs().insertOne(job);jobs.push({jobId:job._id,dateKey,state:job.state});
     }
     void this.processGenerationJobs().catch(error=>this.logger.warn(`Full rebuild dispatch: ${this.errorMessage(error)}`));
@@ -2560,20 +2603,39 @@ export class HealthPlannerService {
     return { jobId: job._id, state: job.state, dateKey: job.dateKey, scope: job.scope ?? 'general', attempts: job.attempts, error: job.error, savedVersion: job.savedVersion, updatedAt: job.updatedAt };
   }
 
+  async getGenerationStatus(ids = '') {
+    const requested = [...new Set(ids.split(',').filter(Boolean))];
+    if (requested.length > 14 || requested.some(id => !/^[0-9a-f-]{36}$/i.test(id))) throw new BadRequestException('Invalid Health job IDs.');
+    const jobs=this.generationJobs();
+    const today=this.getIstDateKey();
+    const range={dateKey:{$gte:today,$lte:this.addDays(today,PREFILL_AHEAD_DAYS-1)}};
+    const [selected, queued, running, leases, next] = await Promise.all([
+      requested.length ? jobs.find({_id:{$in:requested}}).toArray() : jobs.find({...range,state:{$in:['queued','running']}}).sort({priority:1,createdAt:1}).limit(25).toArray(),
+      jobs.countDocuments({...range,state:'queued'}), jobs.countDocuments({...range,state:'running'}),
+      this.runtimeLeases.getActiveLeases(),
+      jobs.find({...range,state:'queued'}).sort({priority:1,createdAt:1}).limit(1).next(),
+    ]);
+    const healthLeases=leases.filter(l=>['health-planner:generation-worker','health-planner:rolling-window','health-planner:strategy'].includes(l.key)).map(l=>({key:l.key,acquiredAt:l.acquiredAt,expiresAt:l.expiresAt}));
+    return {jobs:selected.map(j=>({jobId:j._id,dateKey:j.dateKey,state:j.state,scope:j.scope??'general',attempts:j.attempts,error:j.error,savedVersion:j.savedVersion,updatedAt:j.updatedAt,startedAt:j.startedAt,stage:j.stage,nextRunAt:j.nextRunAt})),queued,running,leases:healthLeases,next:next?{dateKey:next.dateKey,scope:next.scope??'general',nextRunAt:next.nextRunAt,error:next.error}:null};
+  }
+
   @Cron('*/20 * * * * *', { timeZone: TIMEZONE })
   async processGenerationJobs() {
     const lease = await this.runtimeLeases.acquire('health-planner:generation-worker', JOB_LEASE_MS);
     if (!lease) return;
+    let claimed: {id:string;token:string}|undefined;
+    const heartbeat=this.keepHealthLease(lease, JOB_LEASE_MS, async()=>{if(claimed)await this.generationJobs().updateOne({_id:claimed.id,runToken:claimed.token,state:'running'},{$set:{updatedAt:new Date()}});});
     try {
       const jobs = this.generationJobs();
       const now = new Date();
       const runToken = randomUUID();
       const job = await jobs.findOneAndUpdate({ $or: [
-        { state: 'queued', nextRunAt: { $lte: now } },
+        { state: 'queued', $or:[{nextRunAt: {$lte:now}},{nextRunAt:{$exists:false}}] },
         { state: 'running', updatedAt: { $lte: new Date(+now - JOB_LEASE_MS) } },
-      ] }, { $set: { state: 'running', updatedAt: now, runToken }, $inc: { attempts: 1 } }, { sort: { priority: 1, createdAt: 1 }, returnDocument: 'after' });
+      ] }, { $set: { state: 'running', updatedAt: now, startedAt:now, stage:'claimed', runToken }, $inc: { attempts: 1 } }, { sort: { priority: 1, createdAt: 1 }, returnDocument: 'after' });
       if (!job) return;
-      const finish = (state: GenerationJob['state'], extra: Partial<GenerationJob> = {}) => jobs.updateOne({ _id: job._id, runToken }, { $set: { state, updatedAt: new Date(), ...extra } });
+      claimed={id:job._id,token:runToken};
+      const finish = (state: GenerationJob['state'], extra: Partial<GenerationJob> = {}) => jobs.updateOne({ _id: job._id, runToken }, { $set: { state, stage:state, updatedAt: new Date(), ...extra } });
       try {
         const today = this.getIstDateKey();
         if(job.scope==='care_rotation') {
@@ -2599,7 +2661,9 @@ export class HealthPlannerService {
         if (job.scope && job.scope !== 'general' && !previous) throw new Error('Generate the missing full day in AI Plan first.');
         if (previous && (!job.force || previous.generationReason === reason)) { await finish('completed', { savedVersion: previous.version, error: '' }); return; }
         if (previous && (previous.lockedByOwner || previous.status !== HealthPlanStatus.PLANNED)) throw new Error('Day is completed, skipped or owner-locked.');
-        const result = await this.ensureRollingWindow({aheadDays: MAX_AHEAD_DAYS, onlyDateKey: job.dateKey, maxDays: 1, forceRefresh: job.force, scope: job.scope, reason});
+        await heartbeat.assert();
+        await jobs.updateOne({_id:job._id,runToken},{$set:{stage:'planning_or_ai',updatedAt:new Date()}});
+        const result = await this.ensureRollingWindow({aheadDays: MAX_AHEAD_DAYS, onlyDateKey: job.dateKey, maxDays: 1, forceRefresh: job.force, scope: job.scope, reason,onStage:async stage=>{await heartbeat.assert();await jobs.updateOne({_id:job._id,runToken,state:'running'},{$set:{stage,updatedAt:new Date()}});}});
         const g = result.generation as { generated: number; skipped?: string; error?: string; dateKeys?: string[] };
         if (g.skipped === 'another_planner_run_is_active') {
           await finish('queued', { nextRunAt: new Date(Date.now() + 30_000), error: 'Waiting for another planner run.' }); return;
@@ -2612,7 +2676,7 @@ export class HealthPlannerService {
         this.logger.warn(`Health generation job ${job._id} (${job.dateKey}) failed: ${detail}`);
         await finish('failed', { error: detail.slice(0, 500) });
       }
-    } finally { await this.runtimeLeases.release(lease); }
+    } finally { heartbeat.stop(); await this.runtimeLeases.release(lease); }
   }
 
   private async queueAutomaticDay(dateKey: string, force: boolean, reason: string, priority: number, id: string, scope?: string) {
@@ -2942,7 +3006,7 @@ export class HealthPlannerService {
         await this.aiService.generateStructuredResponse<AiHealthPlan>({
           name: 'hsakaa_health_rolling_plan_v26',
           schema: HEALTH_PLAN_SCHEMA,
-          verbosity: 'medium',
+          verbosity: 'low',
           reasoningEffort: 'low',
           maxOutputTokens: 12000,
           timeoutMs: 180_000,
@@ -2969,10 +3033,6 @@ export class HealthPlannerService {
       if (fullContext) { guardOwnedCareSteps(result.data, fullContext); repairBasicCareRoutines(result.data, fullContext); formatDailyCareInstructions(result.data, fullContext); applySkinTreatmentRotation(result.data, { ...fullContext, precedingPlanDays }); applyHairTreatmentRotation(result.data,{...fullContext,precedingPlanDays}); }
       const specificityIssues = [
         ...this.findNutritionSpecificityIssues(result.data),
-        ...this.findNutritionDiversityIssues(
-          result.data,
-          nutritionDiversityContext,
-        ),
         ...this.findDailyRegimenCompletenessIssues(result.data),
         ...(fullContext ? goalSpecificTrainingIssues(result.data,fullContext,precedingPlanDays) : []),
       ];
@@ -2995,7 +3055,7 @@ export class HealthPlannerService {
         result = await this.aiService.generateStructuredResponse<AiHealthPlan>({
           name: 'hsakaa_health_rolling_plan_v26_retry',
           schema: HEALTH_PLAN_SCHEMA,
-          verbosity: 'medium',
+          verbosity: 'low',
           reasoningEffort: 'low',
           maxOutputTokens: 12000,
           timeoutMs: 180_000,
