@@ -389,3 +389,34 @@ it('notifies for documented due and overdue report follow-ups, not invented rete
  const req=buildAdaptiveRequests({...setup,sourceReports},{},now).filter(r=>r.key.startsWith('adaptive:lab_followup'));
  expect(req).toHaveLength(1); expect(req[0].title).toContain('Documented follow-up');
 });
+
+describe('production-shaped saved tolerance report and stale routines',()=>{
+  const report='Skin routine status: face calm; tolerated: Nivea Men Deep Impact Underarm, Chemist at Play Underarm Roll-on, Minimalist Azelaic Acid, Minimalist Salicylic Acid, Minimalist Niacinamide 10%, Minimalist Retinol 0.3%, Minimalist Vitamin C 10%; untested: ; paused: ; stable: 4+ weeks';
+  const products=['CeraVe Face Wash','Neutrogena Hydro Boost Gel','Minimalist Light Fluid SPF 50','Minimalist Niacinamide 10%','Minimalist Retinol 0.3%','Minimalist Vitamin C 10%','Minimalist Salicylic Acid','Minimalist Azelaic Acid'].map(name=>({...owned,name,ingredients:[]}));
+  const context={today:'2026-12-16',productInventory:{products:inventoryForPlanning({products},now)},latestSkinRoutineStatus:{domain:'skincare',update:report,effectiveAt:'2026-12-16T09:36:00Z'},recentOwnerUpdates:[{domain:'skincare',update:'Skin routine status: face calm; tolerated: ; untested: Minimalist Niacinamide 10%; paused: ; stable: ',effectiveAt:'2026-12-16T08:00:00Z'}]};
+  const oldDay=(dateKey:string)=>({dateKey,skincare:{morning:['[OWNED] CeraVe Face Wash - cleanse','[OWNED] Neutrogena Hydro Boost Gel - moisturise','[OWNED] Minimalist Light Fluid SPF 50 - sunscreen'],evening:['[OWNED] CeraVe Face Wash - cleanse','[OWNED] Neutrogena Hydro Boost Gel - moisturise','[DO] Small-area tolerance test: Minimalist Niacinamide 10%'],improvementFocus:'Thursday PM focus: repair, not retinol. Hold facial niacinamide, vitamin C and retinol while readiness is unknown; hold unverified acids. No comparable analyzed photos were supplied.',other:['[REVIEW] The previous test was planned, not confirmed. Record whether this test was done and its result before facial use; do not infer tolerance.','[REVIEW] Seek assessment if the neck rash persists, spreads or worsens.']}});
+  it('uses the exact owner report even when a bounded context contains older untested history',()=>{
+    const d=oldDay('2026-12-17');
+    const readiness=skinTreatmentReadiness(context);
+    expect(readiness.find(x=>x.role==='retinol')).toMatchObject({state:'tolerated',reportedTolerance:true});
+    expect(readiness.find(x=>x.role==='niacinamide')).toMatchObject({state:'tolerated',reportedTolerance:true});
+    expect(readiness.find(x=>x.role==='salicylic_acid')).toMatchObject({state:'unverified_label',reportedTolerance:true});
+    applySkinTreatmentRotation({days:[d]},context);
+    expect(d.skincare.morning[1]).toContain('Vitamin C 10%');
+    expect(d.skincare.evening[1]).toContain('Retinol 0.3%');
+    expect(d.skincare.improvementFocus).not.toContain('readiness is unknown');
+    expect(d.skincare.other.join(' ')).not.toContain('previous test was planned');
+    expect(d.skincare.other.join(' ')).toContain('neck rash');
+    expect(d.skincare.evening.join(' ')).not.toContain('Small-area tolerance test');
+  });
+  it('prioritizes the newest real facial adverse report over confirmed older history',()=>{
+    const d=oldDay('2026-12-17');
+    applySkinTreatmentRotation({days:[d]},{...context,recentOwnerUpdates:[{domain:'skincare',update:'Current facial burning after retinol.',effectiveAt:'2026-12-16T10:00:00Z'}]});
+    expect(d.skincare.evening.join(' ')).not.toContain('[OWNED] Minimalist Retinol');
+  });
+  it('does not remove an already recorded application from its own date during regeneration',()=>{
+    const d=oldDay('2026-12-16');
+    applySkinTreatmentRotation({days:[d]},{...context,recentCareLogs:{skincare:[{date:'2026-12-16',routineItems:[{status:'applied',productName:'Minimalist Vitamin C 10%',applicationAreas:['face'],reactions:['none']}]}]}});
+    expect(d.skincare.morning[1]).toContain('Vitamin C 10%');
+  });
+});

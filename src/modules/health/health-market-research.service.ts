@@ -63,6 +63,10 @@ export class HealthMarketResearchService {
 
   // Public label research only: no inventory status, health records, symptoms or user identity leave this method.
   // In-memory cache is deliberately independent of the owner's health records.
+  getCachedCareLabels(products: CareLabelCandidate[]): CareLabelFact[] {
+    return products.flatMap(p=>{const key=JSON.stringify([p.name.trim(),p.brand?.trim()??'',p.variant?.trim()??'']);const entry=this.labelCache.get(key);return entry && entry.until>Date.now()?[entry.fact]:[];});
+  }
+
   async researchCareLabels(products: CareLabelCandidate[]): Promise<CareLabelFact[]> {
     const keyFor = (p: CareLabelCandidate) => JSON.stringify([p.name.trim(),p.brand?.trim() ?? '',p.variant?.trim() ?? '']);
     const unique = [...new Map(products.filter(p=>p.name?.trim()).map(p=>[keyFor(p),p])).entries()].slice(0,24);

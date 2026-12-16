@@ -912,6 +912,13 @@ export class HealthPlannerService {
     });
 
     const saved = created.toObject();
+    if (dto.domain===HealthOwnerUpdateDomain.SKINCARE && /^Skin routine status:/i.test(update)) {
+      // Keep a durable local repair request even if the browser closes or the lease is busy.
+      const now=new Date();
+      const job:GenerationJob={_id:randomUUID(),dateKey:this.getIstDateKey(),force:true,scope:'care_rotation',priority:0,state:'queued',reason:'owner_care_rotation',attempts:0,createdAt:now,updatedAt:now,nextRunAt:now};
+      try {await this.generationJobs().insertOne(job);void this.processGenerationJobs().catch(error=>this.logger.warn(`Care rotation dispatch: ${this.errorMessage(error)}`));return {...saved,generation:{generated:0,queued:1,jobIds:[job._id]}};}
+      catch(error){return {...saved,generation:{generated:0,error:`Treatment history saved; rotation queue failed: ${this.errorMessage(error)}`}};}
+    }
     if (dto.refreshPlan === false) return saved;
     try {
       const window = await this.getWindow(DEFAULT_AHEAD_DAYS);
@@ -930,7 +937,7 @@ export class HealthPlannerService {
 
   getPolicy() {
     return {
-      version: 'health-os-v3.4-evidence-coaching',
+      version: 'health-os-v3.5-authoritative-care',
       timezone: TIMEZONE,
       coverage: {
         aheadDays: DEFAULT_AHEAD_DAYS,
@@ -2156,6 +2163,13 @@ export class HealthPlannerService {
           if (!current) throw new BadRequestException('Generate the full missing day in AI Plan first.');
           const prior = [...context.previousPlanDays, ...existing].filter(d => d.dateKey < dateKey && d.dateKey >= this.addDays(dateKey, -7));
           const patch = await this.generateScopedPatch(options.scope, dateKey, current as unknown as Record<string, unknown>, context, strategy, prior, options.reason);
+          if(options.scope==='skincare') {
+            const fresh=await this.freshSkinContext();
+            const draft={...JSON.parse(JSON.stringify(current)),...patch,dateKey};
+            const updatedContext={...context,...fresh,precedingPlanDays:prior};
+            guardOwnedCareSteps({days:[draft]},updatedContext);repairBasicCareRoutines({days:[draft]},updatedContext);formatDailyCareInstructions({days:[draft]},updatedContext);applySkinTreatmentRotation({days:[draft]},updatedContext);
+            Object.assign(patch,scopedHealthPatch('skincare',draft));
+          }
           const saved = await this.planModel.findOneAndUpdate(
             {dateKey, isActive:true, status:HealthPlanStatus.PLANNED, lockedByOwner:{$ne:true}, version:current.version},
             {$set:{...scopedHealthPatch(options.scope,patch), generationReason:options.reason, generatedAt:new Date()}, $inc:{version:1}},
@@ -2177,10 +2191,14 @@ export class HealthPlannerService {
             context.configuredSupplements,
           );
           stage = 'plan_persistence';
+          const freshCare = await this.freshSkinContext();
+          const savedPrior = await this.planModel.find({dateKey:{$gte:this.addDays(today,-7),$lt:throughDateKey},isActive:true}).select('dateKey status skincare').sort({dateKey:1}).lean().exec();
           const persisted = await Promise.all(
             batch.data.days.map(async (rawDay) => {
               const day = rawDay as Record<string, unknown>;
               const dateKey = String(day.dateKey);
+              const updatedContext={...context,...freshCare,precedingPlanDays:savedPrior.filter(d=>d.dateKey<dateKey)};
+              guardOwnedCareSteps({days:[day]},updatedContext);repairBasicCareRoutines({days:[day]},updatedContext);formatDailyCareInstructions({days:[day]},updatedContext);applySkinTreatmentRotation({days:[day]},updatedContext);
               const current = existingByDate.get(dateKey);
               if (current?.lockedByOwner) return null;
               const generationMeta = batch;
@@ -2276,15 +2294,30 @@ export class HealthPlannerService {
     }
   }
 
+  // Refresh only care inputs at the write boundary. A slow AI request must not
+  // overwrite a newer owner-confirmed routine using an old context snapshot.
+  private async freshSkinContext() {
+    const today=this.getIstDateKey();
+    const [products,skincareProducts,recentOwnerUpdates,recentSkinLogs,latestSkinRoutineStatus]=await Promise.all([
+      this.productsService.findHealthPlanningProducts(),
+      this.skincareService.findProducts(SkincareProductStatus.ACTIVE),
+      this.listOwnerUpdates(undefined,100),
+      this.skincareService.getLogs(this.addDays(today,-7),today),
+      this.ownerUpdateModel.findOne({domain:HealthOwnerUpdateDomain.SKINCARE,isActive:true,update:/^Skin routine status:/i}).sort({effectiveAt:-1,createdAt:-1}).lean().exec(),
+    ]);
+    return {today,productInventory:{products:inventoryForPlanning(products)},skincareProducts,recentOwnerUpdates,latestSkinRoutineStatus,recentCareLogs:{skincare:recentSkinLogs}};
+  }
+
   async repairSavedCareWindow(scope = 'general') {
     if (!['general','skincare','haircare'].includes(scope)) throw new BadRequestException('Invalid care repair scope.');
     const lease = await this.runtimeLeases.acquire('health-planner:rolling-window', LEASE_TTL_MS, { reason: 'owner_care_repair' });
     if (!lease) throw new ConflictException('Another Health planner run is active. No saved routines were changed.');
     const changedDates: string[] = [];
     let repairedSteps = 0;
+    const conflictDates:string[]=[];
     try {
       const today = this.getIstDateKey();
-      const through = this.addDays(today, DEFAULT_AHEAD_DAYS);
+      const through = this.addDays(today, PREFILL_AHEAD_DAYS - 1);
       const from = this.addDays(today, -7);
       const [products, skincareProducts, haircareProducts, days, recentOwnerUpdates, recentSkinLogs, priorCareDays, latestSkinRoutineStatus] = await Promise.all([
         this.productsService.findHealthPlanningProducts(),
@@ -2297,6 +2330,9 @@ export class HealthPlannerService {
         this.ownerUpdateModel.findOne({domain:HealthOwnerUpdateDomain.SKINCARE,isActive:true,update:/^Skin routine status:/i}).sort({effectiveAt:-1,createdAt:-1}).lean().exec(),
       ]);
       const context = {today,productInventory: {products: inventoryForPlanning(products)}, skincareProducts, haircareProducts,recentOwnerUpdates,latestSkinRoutineStatus,recentCareLogs:{skincare:recentSkinLogs},precedingPlanDays:[...priorCareDays] as unknown[]};
+      const candidates=carePlanningCatalog(context).filter(p=>p.routineEligible&&!p.basicCare&&!p.verifiedLabel);
+      const cached=this.marketResearchService.getCachedCareLabels(candidates.map(p=>({name:String(p.name??''),brand:typeof p.brand==='string'?p.brand:undefined,variant:typeof p.variant==='string'?p.variant:undefined})));
+      Object.assign(context,{careProductResearch:cached});
       const hairContext = scope==='haircare'||scope==='general' ? await this.buildPlanningContext() : undefined;
       for (const day of days) {
         const draft = JSON.parse(JSON.stringify(day));
@@ -2312,10 +2348,10 @@ export class HealthPlannerService {
           {$set:patch,$inc:{version:1}},
           {new:true,runValidators:true},
         ).exec();
-        if(saved) {changedDates.push(day.dateKey);repairedSteps+=count;context.precedingPlanDays.push({...day,...patch});} else context.precedingPlanDays.push(day);
+        if(saved) {changedDates.push(day.dateKey);repairedSteps+=count;context.precedingPlanDays.push({...day,...patch});} else {conflictDates.push(day.dateKey);context.precedingPlanDays.push(day);}
       }
       if(changedDates.length) await this.healthProgressService.syncPlanTasksForDates(changedDates).catch(()=>this.logger.warn('Care repair saved; routine task synchronization needs retry.'));
-      return {...(await this.getWindow(DEFAULT_AHEAD_DAYS)), repair:{changedDates,repairedSteps,eligibleDays:days.length}};
+      return {...(await this.getWindow(DEFAULT_AHEAD_DAYS)), repair:{changedDates,repairedSteps,eligibleDays:days.length,conflictDates,skinReadiness:skinTreatmentReadiness(context).map(({name,role,state,reportedTolerance,blockReason})=>({name,role,state,reportedTolerance,blockReason}))}};
     } finally {await this.runtimeLeases.release(lease);}
   }
 
@@ -2497,6 +2533,26 @@ export class HealthPlannerService {
     return { jobId: job._id, state: job.state, scope };
   }
 
+  async queueFullWindowRebuild() {
+    const window=await this.getWindow(DEFAULT_AHEAD_DAYS);
+    if(!window.setup.planReady) throw new ConflictException('Complete Health onboarding and add an active goal first.');
+    const protectedDates=window.days.filter(d=>d.lockedByOwner||d.status!==HealthPlanStatus.PLANNED).map(d=>d.dateKey);
+    const targets=this.buildDateKeys(window.coverage.today,DEFAULT_AHEAD_DAYS).filter(d=>!protectedDates.includes(d));
+    const missing=new Set(window.coverage.missingDateKeys);
+    const ordered=[...targets].sort((a,b)=>Number(missing.has(b))-Number(missing.has(a))||a.localeCompare(b));
+    const jobs: Array<{jobId:string;dateKey:string;state:string}>=[];
+    const now=new Date();
+    // Queue every date in one request, before dispatch. Navigation cannot stop the rebuild.
+    for(const dateKey of ordered) {
+      const existing=await this.generationJobs().findOne({dateKey,force:true,scope:'general',state:{$in:['queued','running']}});
+      if(existing){jobs.push({jobId:existing._id,dateKey,state:existing.state});continue;}
+      const job:GenerationJob={_id:randomUUID(),dateKey,force:true,scope:'general',priority:missing.has(dateKey)?0:2,state:'queued',reason:'owner_full_rebuild',attempts:0,createdAt:now,updatedAt:now,nextRunAt:now};
+      await this.generationJobs().insertOne(job);jobs.push({jobId:job._id,dateKey,state:job.state});
+    }
+    void this.processGenerationJobs().catch(error=>this.logger.warn(`Full rebuild dispatch: ${this.errorMessage(error)}`));
+    return {jobs,protectedDates};
+  }
+
   async getGenerationJob(id: string) {
     if (!/^[0-9a-f-]{36}$/i.test(id)) throw new BadRequestException('Invalid Health generation job ID.');
     const job = await this.generationJobs().findOne({ _id: id });
@@ -2520,6 +2576,11 @@ export class HealthPlannerService {
       const finish = (state: GenerationJob['state'], extra: Partial<GenerationJob> = {}) => jobs.updateOne({ _id: job._id, runToken }, { $set: { state, updatedAt: new Date(), ...extra } });
       try {
         const today = this.getIstDateKey();
+        if(job.scope==='care_rotation') {
+          try {await this.repairSavedCareWindow('skincare');await finish('completed',{error:''});}
+          catch(error){if(error instanceof ConflictException){await finish('queued',{nextRunAt:new Date(Date.now()+30_000),error:'Waiting for planner lease before applying saved treatment history.'});return;}throw error;}
+          return;
+        }
         if(job.scope==='photo_analysis'||job.scope==='report_analysis') {
           const sourceId=job._id.split(':').pop()!;
           if(job.scope==='photo_analysis') await this.analyzePendingPhoto(sourceId);

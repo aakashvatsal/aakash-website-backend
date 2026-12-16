@@ -659,3 +659,54 @@ describe('automatic evidence refresh',()=>{
     const s=service();s.evidenceSettingsModel={findOne:()=>({lean:()=>({exec:async()=>({autonomy:{skincareRoutine:'locked'}})})})};await s.queueEvidenceRefresh('skincare','photo:abc:1');expect(s.queueAutomaticDay).not.toHaveBeenCalled();
   });
 });
+
+describe('full window rebuild and persisted owner rotation',()=>{
+  it('queues today, missing dates and all future unlocked dates in a single durable request',async()=>{
+    const service=Object.create(HealthPlannerService.prototype) as any;
+    service.getWindow=jest.fn().mockResolvedValue({setup:{planReady:true},coverage:{today:'2026-12-16',missingDateKeys:['2026-12-18']},days:[{dateKey:'2026-12-16',status:'planned'},{dateKey:'2026-12-17',status:'completed'},{dateKey:'2026-12-19',status:'planned',lockedByOwner:true}]});
+    const insertOne=jest.fn().mockResolvedValue({});
+    service.generationJobs=()=>({findOne:jest.fn().mockResolvedValue(null),insertOne});
+    service.processGenerationJobs=jest.fn().mockResolvedValue(undefined);
+    const result=await service.queueFullWindowRebuild();
+    expect(result.protectedDates).toEqual(['2026-12-17','2026-12-19']);
+    expect(result.jobs.map((j:any)=>j.dateKey)).toEqual(['2026-12-18','2026-12-16','2026-12-20','2026-12-21','2026-12-22']);
+    expect(insertOne).toHaveBeenCalledTimes(5);
+    expect(insertOne).toHaveBeenCalledWith(expect.objectContaining({scope:'general',force:true,reason:'owner_full_rebuild'}));
+  });
+  it('records treatment history and queues local repair even when the caller disables AI refresh',async()=>{
+    const service=Object.create(HealthPlannerService.prototype) as any;
+    service.ownerUpdateModel={create:jest.fn().mockResolvedValue({toObject:()=>({update:'Skin routine status: face calm;'})})};
+    const insertOne=jest.fn().mockResolvedValue({});service.generationJobs=()=>({insertOne});service.processGenerationJobs=jest.fn().mockResolvedValue(undefined);
+    service.getIstDateKey=()=> '2026-12-16';
+    const result=await service.createOwnerUpdate({domain:'skincare',update:'Skin routine status: face calm;',refreshPlan:false});
+    expect(result.generation.queued).toBe(1);
+    expect(insertOne).toHaveBeenCalledWith(expect.objectContaining({scope:'care_rotation',reason:'owner_care_rotation'}));
+  });
+});
+
+it('repairs the actual seven-day stored skincare window using the newest saved owner report and persists only care fields without AI',async()=>{
+  const service=Object.create(HealthPlannerService.prototype) as any;
+  service.getIstDateKey=()=> '2026-12-16';
+  const dates=['2026-12-16','2026-12-17','2026-12-18','2026-12-19','2026-12-20','2026-12-21','2026-12-22'];
+  const days=dates.map(dateKey=>({dateKey,version:8,status:'planned',training:{title:'unchanged'},skincare:{morning:['[OWNED] CeraVe Face Wash - cleanse','[OWNED] Neutrogena Hydro Boost Gel - moisturise','[OWNED] Minimalist Light Fluid SPF 50 - sunscreen'],evening:['[OWNED] CeraVe Face Wash - cleanse','[OWNED] Neutrogena Hydro Boost Gel - moisturise'],improvementFocus:'Repair, not retinol. Hold facial niacinamide, vitamin C and retinol while readiness is unknown.',other:['[REVIEW] The previous test was planned, not confirmed. Record whether this test was done and its result before facial use; do not infer tolerance.','[REVIEW] Seek assessment if the neck rash persists.']},bodyCare:{morning:['[DO] Rinse'],evening:['[DO] Change clothes'],improvementFocus:'Basic care',other:[]}}));
+  const report={domain:'skincare',effectiveAt:'2026-12-16T09:36:00Z',update:'Skin routine status: face calm; tolerated: Nivea Men Deep Impact Underarm, Chemist at Play Underarm Roll-on, Minimalist Azelaic Acid, Minimalist Salicylic Acid, Minimalist Niacinamide 10%, Minimalist Retinol 0.3%, Minimalist Vitamin C 10%; untested: ; paused: ; stable: 4+ weeks'};
+  const names=['CeraVe Face Wash','Neutrogena Hydro Boost Gel','Minimalist Light Fluid SPF 50','Minimalist Niacinamide 10%','Minimalist Retinol 0.3%','Minimalist Vitamin C 10%','Minimalist Salicylic Acid','Minimalist Azelaic Acid'];
+  service.productsService={findHealthPlanningProducts:async()=>({products:names.map(name=>({name,category:'skincare',status:'in_use'}))})};
+  service.skincareService={findProducts:async()=>[],getLogs:async()=>[]};service.haircareService={findProducts:async()=>[]};
+  service.listOwnerUpdates=async()=>[{domain:'skincare',effectiveAt:'2026-12-16T08:00:00Z',update:'Skin routine status: face calm; tolerated: ; untested: Minimalist Retinol 0.3%; paused: ; stable: '}];
+  service.ownerUpdateModel={findOne:()=>({sort:()=>({lean:()=>({exec:async()=>report})})})};
+  service.marketResearchService={getCachedCareLabels:()=>[]};
+  service.runtimeLeases={acquire:async()=>({}),release:async()=>undefined};
+  service.getWindow=async()=>({days});service.healthProgressService={syncPlanTasksForDates:async()=>undefined};
+  const findOneAndUpdate=jest.fn().mockImplementation((q:any,patch:any)=>({exec:async()=>{const d=days.find(x=>x.dateKey===q.dateKey)!;Object.assign(d,patch.$set,{version:d.version+1});return d;}}));
+  service.planModel={find:(q:any)=>({sort:()=>({lean:()=>({exec:async()=>days})}),select:()=>({sort:()=>({lean:()=>({exec:async()=>[]})})})}),findOneAndUpdate};
+  const result=await service.repairSavedCareWindow('skincare');
+  expect(result.repair.changedDates).toEqual(dates);
+  expect(days[0].skincare.evening[1]).toContain('Niacinamide 10%');
+  expect(days[1].skincare.evening[1]).toContain('Retinol 0.3%');
+  expect(days[3].skincare.evening).toHaveLength(2);
+  expect(days[5].skincare.evening[1]).toContain('Retinol 0.3%');
+  for(const day of days)expect(day.skincare.morning[1]).toContain('Vitamin C 10%');
+  expect(findOneAndUpdate.mock.calls.every(([,patch])=>Object.keys(patch.$set).every(k=>['skincare','bodyCare'].includes(k)))).toBe(true);
+  expect(days.every(d=>d.training.title==='unchanged')).toBe(true);
+});

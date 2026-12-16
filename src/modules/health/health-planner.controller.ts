@@ -227,6 +227,9 @@ export class HealthPlannerController {
     return this.healthPlannerService.getWindow(query.aheadDays);
   }
 
+  @Post('generation-jobs/rebuild-window')
+  queueFullRebuild() { return this.healthPlannerService.queueFullWindowRebuild(); }
+
   @Post('generation-jobs/missing')
   queueMissing() { return this.healthPlannerService.queueGeneration(); }
 
