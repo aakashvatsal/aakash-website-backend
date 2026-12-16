@@ -52,13 +52,9 @@ function setup(mapping = JSON.stringify({ [teamId]: companyId })) {
     }),
   };
   const workspaces = {
-    findOne: jest
-      .fn()
-      .mockReturnValue({
-        lean: jest
-          .fn()
-          .mockResolvedValue({ allowedChannelIds: [ctx.channelId] }),
-      }),
+    findOne: jest.fn().mockReturnValue({
+      lean: jest.fn().mockResolvedValue({ allowedChannelIds: [ctx.channelId] }),
+    }),
   };
   return {
     service: new SlackFraytoOperationsService(
@@ -79,16 +75,14 @@ describe('Slack Frayto operation guardrails', () => {
 
   it('supports direct deletion without a bridge mapping', async () => {
     const { service } = setup('{}');
-    const spy = jest
-      .spyOn(global, 'fetch')
-      .mockResolvedValue({
-        ok: true,
-        status: 204,
-        text: async () => '',
-      } as Response);
+    const spy = jest.spyOn(global, 'fetch').mockResolvedValue({
+      ok: true,
+      status: 204,
+      text: async () => '',
+    } as Response);
     expect((await service.prepare(ctx))?.resolved).toBe(true);
     expect(String(spy.mock.calls[0][0])).toBe(
-      'https://api2.traydo.com/dockets/delete-purchase-invoice?docketId=DK-40&number=PI-40',
+      'https://api2.traydo.com/docket/delete-purchase-invoice?docketId=DK-40&number=PI-40',
     );
     expect(spy.mock.calls[0][1]?.method).toBe('DELETE');
   });
@@ -109,7 +103,10 @@ describe('Slack Frayto operation guardrails', () => {
       },
     });
     const spy = jest.spyOn(global, 'fetch');
-    const result = await service.prepare(ctx);
+    const result = await service.prepare({
+      ...ctx,
+      message: 'Delete purchase invoice for docket DK-40',
+    });
     expect(result?.needsClarification).toBe(true);
     expect(result?.answer).toContain('purchase invoice number');
     expect(actions.create).not.toHaveBeenCalled();
@@ -129,17 +126,139 @@ describe('Slack Frayto operation guardrails', () => {
     expect(actions.create).not.toHaveBeenCalled();
   });
 
-  it('blocks invented IDs', async () => {
+  it('never sends an invented AI identifier when source roles are explicit', async () => {
     const { service } = setup();
-    const spy = jest.spyOn(global, 'fetch');
+    const spy = jest.spyOn(global, 'fetch').mockResolvedValue({
+      ok: true,
+      status: 204,
+      text: async () => '',
+    } as Response);
+    const result = await service.prepare({
+      ...ctx,
+      message: 'Delete invoice PI-41 for docket DK-40',
+    });
+    expect(result?.resolved).toBe(true);
+    expect(
+      new URL(String(spy.mock.calls[0][0])).searchParams.get('number'),
+    ).toBe('PI-41');
+  });
+
+  it.each([
+    'TDMUM12700750 delete purchase invoice no STPL2843/26-27 | 17 Nov 26',
+    'Please remove the purchase invoice number: STPL2843/26-27 from TDMUM12700750.',
+    'TDMUM12700750 — purchase invoice no. *STPL2843/26-27* delete kar do',
+    'TDMUM12700750 ka invoice STPL2843/26-27 hatao',
+    'Delete purchase invoice no. STPL2843/26-27 from TDMUM12700750 dated 17 November 2026',
+    'TDMUM12700750 का इनवॉइस नंबर STPL2843/26-27 हटा दो',
+    'TDMUM12700750 चा इनव्हॉइस STPL2843/26-27 काढून टाका',
+  ])(
+    'extracts exact IDs despite wording, language or AI truncation: %s',
+    async (message) => {
+      const { service, ai } = setup('{}');
+      ai.generateStructuredResponse.mockResolvedValue({
+        data: {
+          operation: 'delete_purchase_invoice',
+          arguments: {
+            docketNo: 'tdmum12700750',
+            invoiceNo: 'STPL2843',
+            stepNames: [],
+            quotationNo: '',
+            validUntil: '',
+          },
+          clarificationQuestion: '',
+        },
+      });
+      const spy = jest.spyOn(global, 'fetch').mockResolvedValue({
+        ok: true,
+        status: 204,
+        text: async () => '',
+      } as Response);
+      expect((await service.prepare({ ...ctx, message }))?.resolved).toBe(true);
+      const url = new URL(String(spy.mock.calls[0][0]));
+      expect(url.searchParams.get('docketId')).toBe('TDMUM12700750');
+      expect(url.searchParams.get('number')).toBe('STPL2843/26-27');
+      expect(spy.mock.calls[0][1]?.method).toBe('DELETE');
+    },
+  );
+
+  it.each([
+    'TDMUM12700750 delete purchase invoice STPL2843/26-27 and STPL2844/26-27',
+    'TDMUM12700750 TDMUM12700751 delete purchase invoice STPL2843/26-27',
+    'Delete purchase invoice for TDMUM12700750',
+    'Delete purchase invoice STPL2843/26-27',
+    'TDMUM12700750 delete invoice 123 and 456',
+    'TDMUM12700750 delete purchase invoice STPL2843/26-27 | STPL2844/26-27',
+  ])(
+    'does not mutate an ambiguous or incomplete request: %s',
+    async (message) => {
+      const { service, actions } = setup();
+      const spy = jest.spyOn(global, 'fetch');
+      expect(
+        (await service.prepare({ ...ctx, message }))?.needsClarification,
+      ).toBe(true);
+      expect(spy).not.toHaveBeenCalled();
+      expect(actions.create).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([
+    'TDMUM12700750 ka invoice STPL2843/26-27 delete mat karo',
+    'TDMUM12700750 का इनवॉइस STPL2843/26-27 मत हटाओ',
+    'TDMUM12700750 ka invoice STPL2843/26-27 kaise delete kare',
+    'TDMUM12700750 invoice STPL2843/26-27 show karo',
+  ])(
+    'does not mutate a negated, instructional or read-only request: %s',
+    async (message) => {
+      const { service } = setup();
+      const spy = jest.spyOn(global, 'fetch');
+      expect(await service.prepare({ ...ctx, message })).toBeNull();
+      expect(spy).not.toHaveBeenCalled();
+    },
+  );
+
+  it('supports invoice-before-label wording when the AI corroborates the source token', async () => {
+    const { service, ai } = setup();
+    ai.generateStructuredResponse.mockResolvedValue({
+      data: {
+        operation: 'delete_purchase_invoice',
+        arguments: {
+          docketNo: 'TDMUM12700750',
+          invoiceNo: 'STPL2843/26-27',
+          stepNames: [],
+          quotationNo: '',
+          validUntil: '',
+        },
+        clarificationQuestion: '',
+      },
+    });
+    const spy = jest
+      .spyOn(global, 'fetch')
+      .mockResolvedValue({
+        ok: true,
+        status: 204,
+        text: async () => '',
+      } as Response);
     expect(
       (
         await service.prepare({
           ...ctx,
-          message: 'Delete invoice PI-41 for docket DK-40',
+          message:
+            'STPL2843/26-27 purchase invoice — delete from docket TDMUM12700750',
         })
-      )?.needsClarification,
+      )?.resolved,
     ).toBe(true);
+    expect(
+      new URL(String(spy.mock.calls[0][0])).searchParams.get('number'),
+    ).toBe('STPL2843/26-27');
+  });
+
+  it('requires affirmative AI classification even with exact source identifiers', async () => {
+    const { service, ai } = setup();
+    ai.generateStructuredResponse.mockResolvedValue({
+      data: { operation: 'none' },
+    });
+    const spy = jest.spyOn(global, 'fetch');
+    expect(await service.prepare(ctx)).toBeNull();
     expect(spy).not.toHaveBeenCalled();
   });
 
@@ -155,13 +274,11 @@ describe('Slack Frayto operation guardrails', () => {
 
   it('does not claim success for an ambiguous HTTP 200', async () => {
     const { service } = setup();
-    jest
-      .spyOn(global, 'fetch')
-      .mockResolvedValue({
-        ok: true,
-        status: 200,
-        text: async () => '{}',
-      } as Response);
+    jest.spyOn(global, 'fetch').mockResolvedValue({
+      ok: true,
+      status: 200,
+      text: async () => '{}',
+    } as Response);
     expect((await service.prepare(ctx))?.resolved).toBe(false);
   });
 
