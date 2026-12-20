@@ -4,6 +4,7 @@ import { MongooseModule } from '@nestjs/mongoose';
 import { ScheduleModule } from '@nestjs/schedule';
 
 import { HsakaaModule } from './hsakaa/hsakaa.module';
+import { CareerModule } from './modules/career/career.module';
 import { AiModule } from './modules/ai/ai.module';
 import { AuthModule } from './modules/auth/auth.module';
 import { BrainDumpModule } from './modules/brain-dump/brain-dump.module';
@@ -58,6 +59,7 @@ import { UsersModule } from './modules/users/users.module';
     UsersModule,
     WealthModule,
     AiModule,
+    CareerModule,
     ChatModule,
     MemoryModule,
     CompaniesModule,
