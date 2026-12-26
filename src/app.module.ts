@@ -5,6 +5,7 @@ import { ScheduleModule } from '@nestjs/schedule';
 
 import { HsakaaModule } from './hsakaa/hsakaa.module';
 import { CareerModule } from './modules/career/career.module';
+import { OpportunityModule } from './modules/opportunities/opportunity.module';
 import { AiModule } from './modules/ai/ai.module';
 import { AuthModule } from './modules/auth/auth.module';
 import { BrainDumpModule } from './modules/brain-dump/brain-dump.module';
@@ -60,6 +61,7 @@ import { UsersModule } from './modules/users/users.module';
     WealthModule,
     AiModule,
     CareerModule,
+    OpportunityModule,
     ChatModule,
     MemoryModule,
     CompaniesModule,

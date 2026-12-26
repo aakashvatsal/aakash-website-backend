@@ -11,6 +11,7 @@ export enum HsakaaAiUsageFeature {
   SEARCH_QUERY_EMBEDDING = 'search_query_embedding',
   HEALTH_PLANNER = 'health_planner',
   CAREER_STUDIO = 'career_studio',
+  OPPORTUNITY_STUDIO = 'opportunity_studio',
 }
 
 export enum HsakaaAiUsageStatus {
