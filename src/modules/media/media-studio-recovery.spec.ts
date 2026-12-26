@@ -92,3 +92,14 @@ it('allows a below-target editorial recovery even when multiple slots remain, if
     if(previousBudget===undefined)delete process.env.HSAKAA_MEDIA_STUDIO_OUTPUT_TOKEN_BUDGET;else process.env.HSAKAA_MEDIA_STUDIO_OUTPUT_TOKEN_BUDGET=previousBudget;
   }
 });
+
+it('injects a day-specific calendar into the actual writer and editor without private trip details',async()=>{
+  const f=setup();
+  const calendar={occasions:[{title:'Custom public festival',date,phase:'on_day',tentative:false}],travelThemes:['business'],publicThemes:['Creative remote work'],timeAway:true,holidayTheme:false};
+  Object.assign(f.service,{lifeCalendar:{day:jest.fn().mockResolvedValue(calendar)}});
+  await f.service.generateDate(date);
+  const inputs=f.ai.mock.calls.map(([p])=>({name:p.name,input:JSON.parse(p.input)}));
+  expect(inputs.find(i=>i.name==='brand_native_episode_v2')?.input.editorialCalendar).toEqual(expect.objectContaining({role:'primary',occasions:calendar.occasions,travelThemes:['business']}));
+  expect(inputs.find(i=>i.name==='brand_final_editor_v1')?.input.editorialCalendar).toEqual(expect.objectContaining({role:'primary',publicThemes:['Creative remote work']}));
+  expect(f.stored.posts[0].calendarContextKey).toMatch(/^[a-f0-9]{64}$/);
+});

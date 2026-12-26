@@ -1,5 +1,6 @@
+import { MediaStudioLifeCalendarService } from './media-studio-life-calendar.service';
 import { MediaPersonalBufferService } from './media-personal-buffer.service';
-import { Body, Controller, Get, Param, Patch, Post, Query, UseGuards } from '@nestjs/common';
+import { Body, Controller, Delete, Get, Param, Patch, Post, Query, UseGuards } from '@nestjs/common';
 import { HsakaaOwnerSessionGuard } from '../../hsakaa/guards/hsakaa-owner-session.guard';
 import { MediaStudioService } from './media-studio.service';
 import { MediaStudioReleaseService } from './media-studio-release.service';
@@ -7,8 +8,12 @@ import { MediaStudioReleaseService } from './media-studio-release.service';
 @UseGuards(HsakaaOwnerSessionGuard)
 @Controller('media/studio')
 export class MediaStudioController {
-  constructor(private readonly studio: MediaStudioService, private readonly release: MediaStudioReleaseService, private readonly personalBuffer:MediaPersonalBufferService) {}
+  constructor(private readonly studio: MediaStudioService, private readonly release: MediaStudioReleaseService, private readonly personalBuffer:MediaPersonalBufferService, private readonly lifeCalendar:MediaStudioLifeCalendarService) {}
   @Get() overview() { return this.studio.overview(); }
+  @Get('life-calendar') calendar(@Query('from') from?:string,@Query('to') to?:string){return this.lifeCalendar.list(from,to);}
+  @Post('life-calendar') addEvent(@Body() body:Parameters<MediaStudioLifeCalendarService['create']>[0]){this.studio.assertWritingIdle();return this.lifeCalendar.create(body);}
+  @Patch('life-calendar/:id') editEvent(@Param('id') id:string,@Body() body:Parameters<MediaStudioLifeCalendarService['update']>[1]){this.studio.assertWritingIdle();return this.lifeCalendar.update(id,body);}
+  @Delete('life-calendar/:id') deleteEvent(@Param('id') id:string){this.studio.assertWritingIdle();return this.lifeCalendar.remove(id);}
   @Get('release') releaseOverview() { return this.release.overview(); }
   @Get('release/analytics') releaseAnalytics() { return this.release.analytics(); }
   @Post('posts/:date/:id/handoff') handoff(@Param('date') date:string,@Param('id') id:string) {this.studio.assertWritingIdle();return this.release.handoff(date,id);}

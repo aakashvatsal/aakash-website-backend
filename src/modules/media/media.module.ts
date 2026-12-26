@@ -1,3 +1,5 @@
+import { MediaStudioLifeCalendarService } from './media-studio-life-calendar.service';
+import { MediaStudioLifeEvent, MediaStudioLifeEventSchema } from './schemas/media-studio-life-event.schema';
 import { MediaPersonalBufferService } from './media-personal-buffer.service';
 import { CorporateStrategyService } from './corporate/corporate-strategy.service';
 import { CorporateStrategyController } from './corporate/corporate-strategy.controller';
@@ -202,6 +204,7 @@ import {
       { name: MediaVoiceProfile.name, schema: MediaVoiceProfileSchema },
       { name: MediaPlanningCycle.name, schema: MediaPlanningCycleSchema },
       { name: MediaStudioDay.name, schema: MediaStudioDaySchema },
+      { name: MediaStudioLifeEvent.name, schema: MediaStudioLifeEventSchema },
       {
         name: MediaPerformanceInsight.name,
         schema: MediaPerformanceInsightSchema,
@@ -278,6 +281,7 @@ import {
     MediaSeriesService,
     MediaSeriesScheduler,
     MediaStudioService,
+    MediaStudioLifeCalendarService,
     MediaPersonalBufferService,
     MediaStudioReleaseService,
     MediaStudioScheduler,

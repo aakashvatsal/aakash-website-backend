@@ -589,7 +589,7 @@ export class HobbiesService implements OnModuleInit {
             .findOne({ hobbyId: hobby._id, isActive: true })
             .sort({ periodEnd: -1 })
             .select(
-              'period periodStart periodEnd summary wins stuckPoints nextFocus suggestedWeeklyMinutes suggestedSessions suggestedSessionMinutes curriculumRecommendation nextPlan resourceSearchTerms evidenceComparison',
+              'hobbyId period periodStart periodEnd stageKey metrics summary wins stuckPoints coachingNotes nextFocus suggestedWeeklyMinutes suggestedSessions suggestedSessionMinutes curriculumRecommendation nextPlan resourceSearchTerms evidenceComparison',
             )
             .lean(),
         ]);

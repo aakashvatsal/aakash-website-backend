@@ -15,6 +15,7 @@ export type StudioPost = StudioSlot & {
   pinnedComment: string; evidenceId: string; storyArc?:string;
   status: 'ready' | 'needs_review' | 'needs_input' | 'writing_failed';
   reason: string; fingerprint: string; source: string;
+  calendarContextKey?:string;
   concept?:BrandConcept; brandReview?:BrandReview; ownerApprovedDigest?:string;
   editorial?: {score:number;pass:boolean;dimensions:Record<string,number>;issues:string[];version:string};
   trend?: {status:'evergreen'|'verified_signal';title?:string;source?:string;url?:string;publishedAt?:string};
