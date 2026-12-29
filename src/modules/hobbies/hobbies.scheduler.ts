@@ -2,7 +2,6 @@ import { Injectable, Logger } from '@nestjs/common';
 import { Cron } from '@nestjs/schedule';
 
 import { HobbiesCoachingService } from './hobbies-coaching.service';
-import { HobbiesService } from './hobbies.service';
 import { HobbyReviewPeriod } from './schemas/hobby-review.schema';
 
 @Injectable()
@@ -10,14 +9,13 @@ export class HobbiesScheduler {
   private readonly logger = new Logger(HobbiesScheduler.name);
 
   constructor(
-    private readonly hobbiesService: HobbiesService,
     private readonly hobbiesCoachingService: HobbiesCoachingService,
   ) {}
 
   @Cron('0 0 8 * * *', { timeZone: 'Asia/Kolkata' })
   async syncPracticeTasks() {
     try {
-      const result = await this.hobbiesService.syncPracticeTasks();
+      const result = await this.hobbiesCoachingService.syncPracticePlanTasks();
       this.logger.log(
         `Hobby practice-task sync completed: ${result.created} created, ${result.skipped} skipped.`,
       );

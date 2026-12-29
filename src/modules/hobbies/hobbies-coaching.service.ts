@@ -1,12 +1,15 @@
+import { HobbyRoadmapService } from './roadmap/roadmap.service';
 import {
   BadRequestException,
   Injectable,
   NotFoundException,
+  Optional,
 } from '@nestjs/common';
 import { InjectModel } from '@nestjs/mongoose';
 import { Model, Types } from 'mongoose';
 
 import { AiService } from '../ai/ai.service';
+import { SkillIntelligenceService } from './skills/skill-intelligence.service';
 import { LibraryItem } from '../library/schemas/library-item.schema';
 import {
   Task,
@@ -135,6 +138,8 @@ export class HobbiesCoachingService {
     @InjectModel(LibraryItem.name)
     private readonly libraryItemModel: Model<LibraryItem>,
     private readonly aiService: AiService,
+    @Optional() private readonly skillIntelligence?: SkillIntelligenceService,
+    @Optional() private readonly roadmap?: HobbyRoadmapService,
   ) {}
 
   async getCoach(hobbyId: string) {
@@ -189,6 +194,10 @@ export class HobbiesCoachingService {
     }
 
     const range = this.reviewRange(period, anchor);
+    if (hobby.roadmapResetAt && range.end <= new Date(hobby.roadmapResetAt))
+      throw new BadRequestException(
+        'This review period predates your progress reset.',
+      );
     if (!force) {
       const existing = await this.reviewModel.findOne({
         hobbyId: hobby._id,
@@ -224,17 +233,25 @@ export class HobbiesCoachingService {
     );
     const evidence = this.evidenceSummary(sessions as unknown as LeanRecord[]);
 
+    const skillAssessments = this.skillIntelligence
+      ? await this.skillIntelligence
+          .forCoaching(hobby._id, range.end)
+          .catch(() => null)
+      : null;
+
     const response = await this.aiService.generateStructuredResponse<AiReview>({
       name: `hobby_${period}_review_v2`,
       schema: REVIEW_SCHEMA,
       instructions: [
         'You are HSAKAA acting as a practical deliberate-practice coach for Aakash.',
-        'Use only the supplied hobby, curriculum, real completed sessions, ratings, reflections and linked-resource metadata.',
+        'Use only the supplied hobby, curriculum, real completed sessions, skill assessments, ratings, reflections and linked-resource metadata.',
+        'Be candid and evidence-first; do not reward effort with ability scores or flatter the owner. Distinguish assessed performance from time spent and self-reported level. Missing evidence means insufficient evidence, not failure or progress.',
+        'Skill assessments are benchmark-specific and never overall proficiency. Chess.com checkpoints are native rapid rating points, not scores out of 100. Compare only identical benchmarkKey values, respect source labels and limitations. AI reviews are estimates; owner reports are unverified. Use the weakest relevant recent measured benchmark and its nextPractice to adapt the plan. Never create an ability number, official level, mastery or progress claim unsupported by results.',
         'Never invent practice, improvement, mastery, media contents, health state or calendar availability.',
         'If practice volume is low, optimize adherence and simplicity before increasing volume.',
         'Recommend advancing curriculum only when the evidence supports the listed completion criteria; otherwise hold or simplify.',
         'Resource suggestions must be search terms/topics, not fabricated book/course titles.',
-        'Evidence comparisons may use evidence descriptions and session reflections only. Do not claim you watched/listened to an audio/video/photo URL.',
+        'Evidence comparisons may use saved skill assessment results, evidence descriptions and session reflections with their stated limitations. Do not claim you watched/listened to an audio/video/photo URL.',
         'Keep the output concise, concrete and understandable. Prefer exact next exercises over generic encouragement.',
       ].join('\n'),
       input: JSON.stringify({
@@ -270,6 +287,7 @@ export class HobbiesCoachingService {
           })),
         })),
         linkedResources: resources,
+        skillAssessments,
         evidence,
       }),
       verbosity: 'low',
@@ -311,6 +329,19 @@ export class HobbiesCoachingService {
       isActive: true,
     };
 
+    if (this.roadmap) {
+      const live = await this.hobbyModel
+        .findById(hobby._id)
+        .select('roadmapResetAt')
+        .lean();
+      if (
+        (live?.roadmapResetAt?.getTime() ?? 0) !==
+        (hobby.roadmapResetAt?.getTime() ?? 0)
+      )
+        throw new BadRequestException(
+          'Progress was reset during review generation. Retry with fresh evidence.',
+        );
+    }
     return this.reviewModel
       .findOneAndUpdate(
         { hobbyId: hobby._id, period, periodStart: range.start },
@@ -397,8 +428,24 @@ export class HobbiesCoachingService {
       if (!reviewByHobby.has(hobbyId)) reviewByHobby.set(hobbyId, review);
     }
 
+    const roadmapByHobby = new Map<
+      string,
+      Awaited<ReturnType<HobbyRoadmapService['card']>>
+    >();
+    if (this.roadmap) {
+      const roadmap = this.roadmap;
+      for (const hobby of hobbies) {
+        const card = await roadmap.card(hobby, anchor);
+        roadmapByHobby.set(String(hobby._id), card);
+      }
+    }
     const taskLoad = new Map<string, number>();
     for (const task of tasks) {
+      if (
+        task.sourceExternalId?.startsWith('hobby-plan:') ||
+        task.sourceExternalId?.startsWith('hobby-practice:')
+      )
+        continue;
       const date = task.startAt ?? task.dueAt;
       if (!date) continue;
       const key = this.dateKey(date);
@@ -539,6 +586,17 @@ export class HobbiesCoachingService {
           timeWindow,
           minutes,
           focus:
+            (roadmapByHobby.get(id)?.next.assessment
+              ? 'Practice only: ' +
+                (roadmapByHobby.get(id)?.assessmentCycle.latest
+                  ? 'review the last assessment findings and apply the weakest skill in fresh examples.'
+                  : 'prepare for your first benchmark without looking up test answers.') +
+                ' The unlocked assessment is separate from practice time.'
+              : roadmapByHobby
+                  .get(id)
+                  ?.next.steps.map((step) => step.task)
+                  .join(' → ')
+                  .slice(0, 1000)) ||
             latestReview?.nextFocus?.trim() ||
             hobby.nextAction ||
             `Practice ${hobby.name}`,
@@ -562,9 +620,11 @@ export class HobbiesCoachingService {
       generatedAt: new Date().toISOString(),
       weekStart: week.start.toISOString(),
       weekEnd: week.end.toISOString(),
-      source: 'six_month_season_plus_tasks',
+      source: this.roadmap
+        ? 'adaptive_goal_roadmap_plus_tasks'
+        : 'six_month_season_plus_tasks',
       calendarIntegration: 'not_connected_in_backend',
-      note: 'This is the six-month growth-season plan. It schedules no more than two hobbies per day, adapts around Personal OS Tasks workload, and only owner-confirmed sessions count as completed. Google Calendar availability is not inferred.',
+      note: 'Practice is scheduled against each hobby deadline and weekly budget, with no more than two hobbies per day. Only owner-confirmed sessions count. Google Calendar availability is not inferred.',
       slots,
     };
   }
@@ -580,6 +640,28 @@ export class HobbiesCoachingService {
         isActive: true,
       });
       if (exists) {
+        if (this.roadmap) {
+          const startAt = new Date(slot.startAt);
+          await this.taskModel.updateOne(
+            {
+              sourceExternalId,
+              source: TaskSource.HSAKAA,
+              area: 'Hobbies',
+              isActive: true,
+              status: TaskStatus.TODO,
+            },
+            {
+              $set: {
+                description: slot.focus,
+                title: `Practice ${slot.hobbyName} · ${slot.minutes} min`,
+                estimatedMinutes: slot.minutes,
+                startAt,
+                dueAt: new Date(startAt.getTime() + slot.minutes * 60_000),
+                reminderAt: new Date(startAt.getTime() - 30 * 60_000),
+              },
+            },
+          );
+        }
         skipped += 1;
         continue;
       }
@@ -608,6 +690,25 @@ export class HobbiesCoachingService {
         isArchived: false,
       });
       created += 1;
+    }
+    if (this.roadmap) {
+      const currentIds = plan.slots.map(
+        (slot) => `hobby-plan:${slot.hobbyId}:${slot.dateKey}`,
+      );
+      await this.taskModel.updateMany(
+        {
+          source: TaskSource.HSAKAA,
+          area: 'Hobbies',
+          isActive: true,
+          status: TaskStatus.TODO,
+          sourceExternalId: {
+            $regex: /^hobby-plan:[a-f\d]{24}:/i,
+            $nin: currentIds,
+          },
+          startAt: { $gte: new Date(), $lt: new Date(plan.weekEnd) },
+        },
+        { $set: { status: TaskStatus.CANCELLED, isActive: false } },
+      );
     }
     return { created, skipped, slots: plan.slots.length };
   }

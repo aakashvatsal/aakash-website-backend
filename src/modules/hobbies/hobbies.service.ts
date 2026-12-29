@@ -95,14 +95,6 @@ export class HobbiesService implements OnModuleInit {
       { preferredPracticeTime: { $exists: false } },
       { $set: { preferredPracticeTime: HobbyPracticeTimeWindow.FLEXIBLE } },
     );
-    await this.hobbyModel.updateOne(
-      { slug: 'guitar' },
-      { $set: { preferredPracticeTime: HobbyPracticeTimeWindow.EVENING } },
-    );
-    await this.hobbyModel.updateOne(
-      { slug: 'voice-singing' },
-      { $set: { preferredPracticeTime: HobbyPracticeTimeWindow.MORNING } },
-    );
     await this.hobbyModel.updateMany(
       { ownerCompletionRequired: { $exists: false } },
       { $set: { ownerCompletionRequired: true } },
@@ -131,39 +123,15 @@ export class HobbiesService implements OnModuleInit {
       this.spanishStarter(),
       this.storytellingStarter(),
     ];
-    const seasonSlugs = starters
-      .map((starter) => starter.slug)
-      .filter((slug): slug is string => Boolean(slug));
     let created = 0;
-    let updated = 0;
-
-    for (const starter of starters) {
-      const existing = await this.hobbyModel.findOne({ slug: starter.slug });
-      if (!existing) {
+    // Seed only an empty portfolio; never restore, pause or overwrite user-selected hobbies on restart.
+    if ((await this.hobbyModel.countDocuments({})) === 0) {
+      for (const starter of starters) {
         await this.hobbyModel.create(starter);
         created += 1;
-        continue;
       }
-      if (existing.seasonKey === FOUNDATION_SEASON_KEY) continue;
-
-      const linkedLibraryItemIds = existing.linkedLibraryItemIds ?? [];
-      Object.assign(existing, starter);
-      existing.linkedLibraryItemIds = linkedLibraryItemIds;
-      existing.isActive = true;
-      existing.isArchived = false;
-      await existing.save();
-      updated += 1;
     }
-
-    await this.hobbyModel.updateMany(
-      {
-        slug: { $nin: seasonSlugs },
-        status: { $in: [HobbyStatus.ACTIVE, HobbyStatus.MAINTENANCE] },
-        isActive: true,
-        isArchived: false,
-      },
-      { $set: { status: HobbyStatus.PAUSED } },
-    );
+    const updated = 0;
 
     return { created, updated, activeSeason: FOUNDATION_SEASON_KEY };
   }
@@ -707,8 +675,8 @@ export class HobbiesService implements OnModuleInit {
               : 'light',
         recommendation:
           cards.length >= MAX_ACTIVE_HOBBIES
-            ? 'This six-month season is full at five hobbies. Keep the weekly plan capped at two hobby sessions per day and rotate only after the season review.'
-            : 'There is room in the six-month season, but never exceed five active hobbies or two hobby sessions in one day.',
+            ? 'Your active portfolio is full at five hobbies. Pause or archive one to rotate in another; keep the practice plan capped at two hobbies per day.'
+            : 'There is room for another active hobby, within five active hobbies and two hobby sessions per day.',
       },
       nextHobby,
     };

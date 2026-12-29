@@ -164,6 +164,25 @@ export class Hobby {
   @Prop()
   targetDate?: Date;
 
+  // A target is tied to one identical benchmark, never a blended hobby score.
+  @Prop({ trim: true })
+  roadmapBenchmarkKey?: string;
+
+  @Prop({ min: 0 })
+  roadmapTarget?: number;
+
+  @Prop()
+  roadmapBaselineValue?: number;
+
+  @Prop()
+  roadmapBaselineAt?: Date;
+
+  @Prop()
+  roadmapGoalSetAt?: Date;
+
+  @Prop()
+  roadmapResetAt?: Date;
+
   @Prop({ trim: true, index: true })
   seasonKey?: string;
 
