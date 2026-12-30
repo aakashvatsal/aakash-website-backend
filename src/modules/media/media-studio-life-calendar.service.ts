@@ -3,9 +3,10 @@ import { InjectModel } from '@nestjs/mongoose';
 import { Model, Types } from 'mongoose';
 import { MediaStudioLifeEvent } from './schemas/media-studio-life-event.schema';
 import { automaticOccasions, calendarContext, isLifeDate, LIFE_EVENT_KINDS, TRAVEL_CATEGORIES, MOVABLE_CALENDAR_YEAR, overlaps, type LifeEvent, type LifeEventKind, type TravelCategory } from './media-studio-life-calendar';
+import { totalTravellers, validateTravelDetails } from './media-studio-travel';
 import { studioAddDays, studioLocalDate } from './media-studio-policy';
 
-type EventInput=Partial<Record<'title'|'kind'|'startDate'|'endDate'|'category'|'destination'|'notes'|'publicTheme'|'contentMode'|'replaces',unknown>>;
+type EventInput=Partial<Record<'title'|'kind'|'startDate'|'endDate'|'category'|'destination'|'notes'|'publicTheme'|'contentMode'|'replaces'|'companions'|'stays',unknown>>;
 @Injectable()
 export class MediaStudioLifeCalendarService {
   constructor(@InjectModel(MediaStudioLifeEvent.name) private readonly events:Model<MediaStudioLifeEvent>){}
@@ -17,7 +18,7 @@ export class MediaStudioLifeCalendarService {
     const builtins=automaticOccasions(from,to);
     const records=await this.events.find({$or:[{startDate:{$lte:to},endDate:{$gte:from}},{replaces:{$in:builtins.map(e=>e.id)}}]}).lean();
     const replaced=new Set(records.map(e=>e.replaces).filter(Boolean));
-    const personal:LifeEvent[]=records.map(e=>({id:String(e._id),title:e.title,kind:e.kind,startDate:e.startDate,endDate:e.endDate,category:e.category,destination:e.destination,notes:e.notes,publicTheme:e.publicTheme,contentMode:e.contentMode,source:'personal',replaces:e.replaces}));
+    const personal:LifeEvent[]=records.map(e=>({id:String(e._id),title:e.title,kind:e.kind,startDate:e.startDate,endDate:e.endDate,category:e.category,destination:e.destination,notes:e.notes,publicTheme:e.publicTheme,contentMode:e.contentMode,source:'personal',replaces:e.replaces,...(e.kind==='travel'?{companions:e.companions,stays:e.stays,totalPeople:e.companions===undefined?undefined:totalTravellers(e.companions)}:{})}));
     return {from,to,movableCalendarYear:MOVABLE_CALENDAR_YEAR,events:[...builtins.filter(e=>!replaced.has(e.id)),...personal.filter(e=>overlaps(e,from,to))].sort((a,b)=>a.startDate.localeCompare(b.startDate)||a.title.localeCompare(b.title))};
   }
   async day(date:string){const {events}=await this.list(date,studioAddDays(date,1));return calendarContext(date,events);}
@@ -42,7 +43,9 @@ export class MediaStudioLifeCalendarService {
       const date=replaces.split(':').at(-1);
       if(!isLifeDate(date)||!automaticOccasions(date,date).some(e=>e.id===replaces)||kind!=='occasion')throw new BadRequestException('Invalid automatic occasion override.');
     }
-    return {title,kind,startDate,endDate,category,destination:kind==='travel'?str('destination',160):'',notes:str('notes',1000),publicTheme:kind!=='occasion'&&contentMode==='theme'?str('publicTheme',240):'',contentMode,replaces};
+    let travelDetails:ReturnType<typeof validateTravelDetails>={companions:undefined,stays:undefined};
+    if(kind==='travel'){try{travelDetails=validateTravelDetails(input,startDate,endDate,isLifeDate);}catch(error){throw new BadRequestException(error instanceof Error?error.message:'Invalid travel details.');}}
+    return {title,kind,startDate,endDate,category,destination:kind==='travel'?str('destination',160):'',notes:str('notes',1000),publicTheme:kind!=='occasion'&&contentMode==='theme'?str('publicTheme',240):'',contentMode,replaces,...travelDetails};
   }
   async create(input:EventInput){
     const data=this.validate(input);
@@ -53,9 +56,9 @@ export class MediaStudioLifeCalendarService {
     if(!Types.ObjectId.isValid(id))throw new NotFoundException('Calendar event not found.');
     const current=await this.events.findById(id).lean();
     if(!current)throw new NotFoundException('Calendar event not found.');
-    const data=this.validate({...input,replaces:current.replaces});
-    const {category,replaces,...rest}=data;
-    await this.events.updateOne({_id:id},{$set:{...rest,...(category?{category}:{}),...(replaces?{replaces}:{})},...(!category?{$unset:{category:1}}:{})});
+    const data=this.validate({...input,replaces:current.replaces,companions:input.companions===undefined?current.companions:input.companions,stays:input.stays===undefined?current.stays:input.stays});
+    const {category,replaces,companions,stays,...rest}=data;
+    await this.events.updateOne({_id:id},{$set:{...rest,...(category?{category}:{}),...(replaces?{replaces}:{}),...(companions!==undefined?{companions}:{}),...(stays!==undefined?{stays}:{})},...(!category?{$unset:{category:1,companions:1,stays:1}}:{})});
     return {id};
   }
   async remove(id:string){

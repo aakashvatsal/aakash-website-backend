@@ -6,7 +6,10 @@ import {
   LEGACY_PROVIDER_FAILURE,
   LEGACY_QUALITY_FAILURE,
   opportunityLane,
-  type OpportunityAiResult,
+  type OpportunityMarketResult,
+  type OpportunityExecutionPlan,
+  OPPORTUNITY_MARKET_SCHEMA,
+  OPPORTUNITY_EXECUTION_SCHEMA,
   manualAttemptLimit,
   OPPORTUNITY_PLAN_SCHEMA,
   researchGate,
@@ -332,21 +335,40 @@ function harness(initial: OpportunityState = state()) {
   }));
   const plan = samplePlan();
   const writer = jest.fn(
-    async (): Promise<{
-      data: OpportunityAiResult;
+    async (request: {
+      name: string;
+    }): Promise<{
+      data: OpportunityMarketResult | OpportunityExecutionPlan;
       model: string;
       responseId: string;
       usage: null;
-    }> => ({
-      data: {
-        viable: true,
-        reason: 'Synthetic only',
-        plan,
-      },
-      model: 'test',
-      responseId: 'plan',
-      usage: null,
-    }),
+    }> => {
+      const keys = request.name.includes('execution')
+        ? Object.keys(OPPORTUNITY_EXECUTION_SCHEMA.properties as object)
+        : Object.keys(
+            (
+              OPPORTUNITY_MARKET_SCHEMA.properties as Record<
+                string,
+                { anyOf: Record<string, unknown>[] }
+              >
+            ).plan.anyOf[0].properties as object,
+          );
+      const section = Object.fromEntries(
+        keys.map((key) => [key, plan[key as keyof OpportunityPlan]]),
+      );
+      return {
+        data: request.name.includes('execution')
+          ? (section as OpportunityExecutionPlan)
+          : {
+              viable: true,
+              reason: 'Synthetic only',
+              plan: section as OpportunityMarketResult['plan'],
+            },
+        model: 'test',
+        responseId: 'plan',
+        usage: null,
+      };
+    },
   );
   const usage = {
     assertBudget: jest.fn(async () => {}),
@@ -413,8 +435,8 @@ describe('Opportunity Studio persistence and asynchronous workflow', () => {
       }),
     ]);
     expect(h.research).toHaveBeenCalledTimes(2);
-    expect(h.writer).toHaveBeenCalledTimes(2);
-    expect(h.usage.assertBudget).toHaveBeenCalledTimes(4);
+    expect(h.writer).toHaveBeenCalledTimes(3);
+    expect(h.usage.assertBudget).toHaveBeenCalledTimes(5);
     const first = opportunityLane(h.state().run!.day, 1, 1);
     const second = opportunityLane(h.state().run!.day, 1, 2);
     expect(first).not.toBe(second);
@@ -478,7 +500,7 @@ describe('Opportunity Studio persistence and asynchronous workflow', () => {
     await h.service.startResearch();
     await h.settle();
     expect(h.research).toHaveBeenCalledTimes(2);
-    expect(h.writer).toHaveBeenCalledTimes(1);
+    expect(h.writer).toHaveBeenCalledTimes(2);
     expect(h.state().current?.status).toBe('pending');
     expect(h.state().run?.screenings?.[0]).toMatchObject({
       stage: 'research',
@@ -606,7 +628,7 @@ describe('Opportunity Studio persistence and asynchronous workflow', () => {
     expect(h.writer).toHaveBeenCalledWith(
       expect.objectContaining({
         model: 'gpt-6.1-terra',
-        maxOutputTokens: 12000,
+        maxOutputTokens: 9000,
       }),
     );
     expect(h.state().run?.failure).toMatchObject({
@@ -618,6 +640,91 @@ describe('Opportunity Studio persistence and asynchronous workflow', () => {
     expect(h.state().current).toBeNull();
   });
 
+  it('retries only the truncated execution section and publishes a complete validated plan', async () => {
+    const h = harness(),
+      original = h.writer.getMockImplementation()!;
+    let executionCalls = 0;
+    h.writer.mockImplementation(async (request) => {
+      if (request.name.includes('execution') && executionCalls++ === 0)
+        throw Object.assign(
+          new Error(
+            'AI structured response did not complete: max_output_tokens. responseId=resp_limit',
+          ),
+          {
+            usage: { inputTokens: 100, outputTokens: 9000, totalTokens: 9100 },
+          },
+        );
+      return original(request);
+    });
+    await h.service.startResearch();
+    await h.settle();
+    expect(h.research).toHaveBeenCalledTimes(1);
+    expect(h.writer).toHaveBeenCalledTimes(3);
+    expect(h.writer).toHaveBeenNthCalledWith(
+      3,
+      expect.objectContaining({
+        name: 'opportunity_plan_execution_v2',
+        maxOutputTokens: 12000,
+      }),
+    );
+    expect(h.usage.record).toHaveBeenCalledWith(
+      expect.objectContaining({
+        responseId: 'resp_limit',
+        usage: { inputTokens: 100, outputTokens: 9000, totalTokens: 9100 },
+      }),
+    );
+    expect(
+      h.state().current?.plan.operations.workflows.length,
+    ).toBeGreaterThanOrEqual(5);
+    expect(h.state().run?.status).toBe('completed');
+  });
+  it('does not save a partial plan if the compact retry is also truncated', async () => {
+    const h = harness(),
+      original = h.writer.getMockImplementation()!;
+    h.writer.mockImplementation((request) =>
+      request.name.includes('execution')
+        ? Promise.reject(
+            new Error(
+              'AI structured response did not complete: max_output_tokens. responseId=resp_limit',
+            ),
+          )
+        : original(request),
+    );
+    await h.service.startResearch();
+    await h.settle();
+    expect(h.writer).toHaveBeenCalledTimes(3);
+    expect(h.state().current).toBeNull();
+    expect(h.state().run?.failure?.code).toBe('output_limit');
+    expect(h.state().run?.planningVersion).toBe(2);
+  });
+  it('permits one extra manual attempt for a pre-upgrade output-limit failure, never for a new sectioned run', () => {
+    const initial = state();
+    const now = new Date();
+    initial.lastAttemptDay = istDay(now);
+    initial.attemptsToday = 2;
+    initial.run = {
+      id: 'old',
+      day: initial.lastAttemptDay,
+      status: 'failed',
+      stage: 'failed',
+      startedAt: now,
+      expiresAt: now,
+      settingsSnapshot: initial.settings,
+      trigger: 'manual',
+      failure: {
+        stage: 'planning',
+        code: 'output_limit',
+        message: 'Truncated',
+        retryable: true,
+      },
+    };
+    expect(manualAttemptLimit(initial)).toBe(3);
+    expect(researchGate(initial, 'manual').allowed).toBe(true);
+    expect(researchGate(initial, 'scheduled').allowed).toBe(false);
+    initial.run.planningVersion = 2;
+    expect(manualAttemptLimit(initial)).toBe(2);
+    expect(researchGate(initial, 'manual').allowed).toBe(false);
+  });
   it('does not automatically research unless the global automation flag is enabled', async () => {
     const h = harness();
     expect((await h.service.overview()).autoResearchEnabled).toBe(false);
@@ -638,8 +745,8 @@ describe('Opportunity Studio persistence and asynchronous workflow', () => {
     const current = h.state().current!;
     expect(current.status).toBe('pending');
     expect(h.research).toHaveBeenCalledTimes(1);
-    expect(h.writer).toHaveBeenCalledTimes(1);
-    expect(h.usage.assertBudget).toHaveBeenCalledTimes(2);
+    expect(h.writer).toHaveBeenCalledTimes(2);
+    expect(h.usage.assertBudget).toHaveBeenCalledTimes(3);
     await expect(h.service.startResearch()).rejects.toThrow();
     await h.service.decide(current.id, {
       decision: 'proceed',

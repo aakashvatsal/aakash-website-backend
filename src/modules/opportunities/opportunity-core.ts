@@ -193,6 +193,8 @@ export type OpportunityRun = {
   day: string;
   status: 'running' | 'completed' | 'failed';
   stage: 'research' | 'planning' | 'validation' | 'completed' | 'failed';
+  planningVersion?: number;
+  planSection?: 'market' | 'execution';
   round?: number;
   maxRounds?: number;
   attemptNumber?: number;
@@ -309,6 +311,17 @@ export function manualAttemptLimit(
   // compatibility recovery was already used. V3 runs can never unlock it.
   if (used === 2 && legacyProvider) return 3;
   if (used >= 2 && used < 4 && legacyQuality) return used + 1;
+  // One manual upgrade recovery from the pre-section planner's token-limit failure.
+  // New runs carry planningVersion and cannot repeatedly unlock extra attempts.
+  if (
+    used >= 2 &&
+    used < 5 &&
+    todayFailed &&
+    !run.planningVersion &&
+    run.failure?.stage === 'planning' &&
+    run.failure.code === 'output_limit'
+  )
+    return used + 1;
   return Math.max(2, Math.min(used, 4));
 }
 /** Scheduled: one attempt on an IST day. Manual: two, plus bounded legacy recovery. */
@@ -538,6 +551,64 @@ export const OPPORTUNITY_RESPONSE_SCHEMA = obj({
   reason: str,
   plan: { anyOf: [OPPORTUNITY_PLAN_SCHEMA, { type: 'null' }] },
 });
+// Separate strict schemas keep each provider response well below the 12k hard cap.
+const MARKET_KEYS = [
+  'title',
+  'conceptKey',
+  'category',
+  'oneLiner',
+  'executiveCase',
+  'demandSignals',
+  'competitors',
+  'differentiation',
+  'marketSizing',
+  'product',
+  'goToMarket',
+  'economics',
+] as const;
+const EXECUTION_KEYS = [
+  'operations',
+  'roadmap',
+  'northStar',
+  'risks',
+  'decision',
+] as const;
+export type OpportunityMarketPlan = Pick<
+  OpportunityPlan,
+  (typeof MARKET_KEYS)[number]
+>;
+export type OpportunityExecutionPlan = Pick<
+  OpportunityPlan,
+  (typeof EXECUTION_KEYS)[number]
+>;
+export type OpportunityMarketResult = {
+  viable: boolean;
+  reason: string;
+  plan: OpportunityMarketPlan | null;
+};
+const sectionSchema = (keys: readonly (keyof OpportunityPlan)[]) =>
+  obj(
+    Object.fromEntries(
+      keys.map((key) => [
+        key,
+        (OPPORTUNITY_PLAN_SCHEMA.properties as Record<string, JsonSchema>)[key],
+      ]),
+    ),
+  );
+export const OPPORTUNITY_MARKET_SCHEMA = obj({
+  viable: { type: 'boolean' },
+  reason: str,
+  plan: { anyOf: [sectionSchema(MARKET_KEYS), { type: 'null' }] },
+});
+export const OPPORTUNITY_EXECUTION_SCHEMA = sectionSchema(EXECUTION_KEYS);
+export function validateMarketSection(value: OpportunityMarketResult) {
+  checkShape(value, OPPORTUNITY_MARKET_SCHEMA, 'market section');
+  return value;
+}
+export function validateExecutionSection(value: OpportunityExecutionPlan) {
+  checkShape(value, OPPORTUNITY_EXECUTION_SCHEMA, 'execution section');
+  return value;
+}
 export type OpportunityAiResult = {
   viable: boolean;
   reason: string;

@@ -1,4 +1,4 @@
-import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
+import { BadRequestException, Injectable, NotFoundException, Optional } from '@nestjs/common';
 import { InjectModel } from '@nestjs/mongoose';
 import { Model } from 'mongoose';
 import { MediaStudioDay } from './schemas/media-studio-day.schema';
@@ -9,6 +9,8 @@ import { MediaPlatform, MediaPostType, MediaPostStatus } from './schemas/media-p
 import { StudioPost, StudioSlot, studioAddDays, studioLocalDate, isStudioVideo, studioPostForFormat, studioBody } from './media-studio-policy';
 import { isWorldSeries, worldProgress, validWorldEpisode, worldPart, sameWorldPart } from './media-world-series';
 import { reviewStudioPost } from './media-studio-editorial';
+import { MediaStudioLifeCalendarService } from './media-studio-life-calendar.service';
+import { calendarDraftIssues, calendarContextKey, TRAVEL_SERIES_KEY } from './media-studio-life-calendar';
 import { reviewDigest } from './media-brand-intelligence';
 
 /**
@@ -23,6 +25,7 @@ export class MediaStudioReleaseService {
     @InjectModel(MediaContentItem.name) private readonly content: Model<MediaContentItem>,
     @InjectModel(MediaPublication.name) private readonly publications: Model<MediaPublication>,
     @InjectModel(MediaMetricSnapshot.name) private readonly metrics: Model<MediaMetricSnapshot>,
+    @Optional() private readonly lifeCalendar?:MediaStudioLifeCalendarService,
   ) {}
 
   static key(date: string, id: string): string { return `studio-v7:${date}:${id}`; }
@@ -34,6 +37,7 @@ export class MediaStudioReleaseService {
     const stored=((day?.posts??[]) as unknown as StudioPost[]).find(p=>p.id===id);
     const post=stored?studioPostForFormat(stored):undefined;
     if(!post) throw new NotFoundException('Studio writing package not found');
+    if(this.lifeCalendar){const current=await this.lifeCalendar.day(date);const issues=calendarDraftIssues(current,post);if(issues.length)throw new BadRequestException(issues.join('; '));if(post.seriesKey===TRAVEL_SERIES_KEY&&(post.calendarContextKey??'none')!==calendarContextKey(current))throw new BadRequestException('Travel permissions or locations changed. Review and refresh this writing before creating a new production draft.');}
     const review=reviewStudioPost(post);
     if(post.status!=='ready' || post.ownerApprovedDigest!==reviewDigest(post) || !review.pass || !post.title || !post.hook)
       throw new BadRequestException('Complete and pass editorial review before creating a production draft.');

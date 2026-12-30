@@ -6,10 +6,10 @@ const active=Array.from({length:5},(_,i)=>({key:`series_${i}`,name:`Series ${i}`
 const slots=studioBuildSlots(date,active);
 const subjects=['Sundial shadows','Paper bridge','Lunar orbit','Chess endgame','Coffee filter'];
 const review={dimensions:Object.fromEntries(Object.keys(WEIGHTS).map(k=>[k,9.2])),issues:[],hardBlocks:[],explanation:'A specific audience payoff.'};
-function idea(s:StudioSlot){const n=slots.findIndex(x=>x.id===s.id);const subject=subjects[n]||'Wind direction';return {title:subject,hook:`How does ${subject} change what we notice?`,alternateHook:`Compare the two versions of ${subject}`,premise:`A comparison of ${subject} using real objects and an explicit method`,mechanism:'demonstration',payoff:`A visible comparison using ${subject}`,visual:`Film ${subject}`,audienceReason:`Understand ${subject}`,sourceMode:'proposal',evidenceId:''};}
+function idea(s:StudioSlot){const n=slots.findIndex(x=>x.id===s.id);const subject=s.seriesKey==='calendar-travel-diary'?['Travel packing','Airport layover','Hotel scenery','Travel food market','Train ride'][n]??'Travel scenery':subjects[n]||'Wind direction';return {title:subject,hook:`How does ${subject} change what we notice?`,alternateHook:`Compare the two versions of ${subject}`,premise:`A comparison of ${subject} using real objects and an explicit method`,mechanism:'demonstration',payoff:`A visible comparison using ${subject}`,visual:`Film ${subject}`,audienceReason:`Understand ${subject}`,sourceMode:'proposal',evidenceId:''};}
 function setup(){let stored:any={};let current:StudioSlot;const ledger:any[]=[];let failureId='';let finalFail=false;const days:any={db:{collection:()=>({createIndex:async()=> 'unique_media_hook_keys',find:()=>({toArray:async()=>ledger}),insertOne:async(doc:any)=>{if(ledger.some(old=>old.keys.some((key:string)=>doc.keys.includes(key))))throw Object.assign(Error('duplicate'),{code:11000});ledger.push(doc);}})},find:()=>({select:()=>({lean:async()=>stored.date?[stored]:[]})}),findOne:()=>({lean:async()=>stored.date?stored:null}),updateOne:async(_:any,u:any)=>{if(u.$set)stored={...stored,...u.$set,date};if(u.$push?.creativeMemory)stored.creativeMemory=[...(stored.creativeMemory??[]),...u.$push.creativeMemory.$each];if(u.$push?.supersededDrafts)stored.supersededDrafts=[...(stored.supersededDrafts??[]),...u.$push.supersededDrafts.$each];}};
-const ai=jest.fn(async(p:any)=>{const input=JSON.parse(p.input);if(input.slot)current=input.slot;const c=input.concept??idea(current);let data:any;
- if(p.name==='brand_native_episode_v2'){if(current.id===failureId)throw new Error('max_output_tokens outputTokens=4000 reasoningTokens=4000');data={posts:[{slotId:current.id,title:c.title,hook:c.hook,hookAlternatives:[c.alternateHook],premise:c.premise,payoff:c.payoff,sourceMode:c.sourceMode,researchSourceIds:[],copy:'Compare two approaches before deciding which is clearer.',script:Array.from({length:15},(_,i)=>`Example ${i} demonstrates the method.`).join(' '),shotLocation:'Desk',shotList:[1,2,3].map(i=>({time:String(i),shot:'Example',direction:'Film the comparison',spokenLine:''})),slides:[{headline:c.title,copy:'Compare two versions before choosing.',visual:c.visual}],cover:c.title,caption:'A proposed comparison.',hashtags:[],pinnedComment:'Which works?',evidenceId:'',storyArc:c.premise}]};}else if(p.name==='brand_final_editor_v1'){if(finalFail)throw new Error('editor unavailable');data=review;}
+const ai=jest.fn(async(p:any)=>{const input=JSON.parse(p.input);if(input.slot)current=input.slot;const c=input.concept??idea(current);const local=input.editorialCalendar?.travelLocations?.[0];if(local&&p.name==='brand_native_episode_v2'){const subject=local.city+' '+c.title;c.title=subject;c.hook='Discover '+subject+' on a future trip';c.alternateHook='Explore the local character of '+subject;c.visual='Show a public location';}let data:any;
+ if(p.name==='brand_native_episode_v2'){if(current.id===failureId)throw new Error('max_output_tokens outputTokens=4000 reasoningTokens=4000');data={posts:[{slotId:current.id,title:c.title,hook:c.hook,hookAlternatives:[c.alternateHook],premise:c.premise,payoff:c.payoff,sourceMode:c.sourceMode,researchSourceIds:local?['0']:[],copy:'Compare two approaches before deciding which is clearer.',script:Array.from({length:15},(_,i)=>`Example ${i} demonstrates the method.`).join(' '),shotLocation:'Desk',shotList:[1,2,3].map(i=>({time:String(i),shot:'Example',direction:'Film the comparison',spokenLine:''})),slides:[{headline:c.title,copy:'Compare two versions before choosing.',visual:c.visual}],cover:c.title,caption:'A proposed comparison.',hashtags:[],pinnedComment:'Which works?',evidenceId:'',storyArc:c.premise}]};}else if(p.name==='brand_final_editor_v1'){if(finalFail)throw new Error('editor unavailable');data=review;}
  return {data,usage:{inputTokens:50,outputTokens:100,reasoningTokens:10}};});
  const service=new MediaStudioService(days,{find:()=>({select:()=>({lean:async()=>[]})})} as any,{} as any,{} as any,{} as any,{generateStructuredResponse:ai} as any,{activePortfolio:async()=>active} as any,{} as any);
  jest.spyOn(service as any,'context').mockResolvedValue({evidence:[],hobbies:[],companies:[],voice:''});jest.spyOn(service as any,'recentCopy').mockResolvedValue([]);jest.spyOn(service as any,'ensureDate').mockImplementation(()=>{});
@@ -95,11 +95,43 @@ it('allows a below-target editorial recovery even when multiple slots remain, if
 
 it('injects a day-specific calendar into the actual writer and editor without private trip details',async()=>{
   const f=setup();
-  const calendar={occasions:[{title:'Custom public festival',date,phase:'on_day',tentative:false}],travelThemes:['business'],publicThemes:['Creative remote work'],timeAway:true,holidayTheme:false};
+  const calendar={occasions:[{title:'Custom public festival',date,phase:'on_day',tentative:false}],travelThemes:['business'],publicThemes:['Creative remote work'],timeAway:true,travelActive:true,holidayTheme:false};
   Object.assign(f.service,{lifeCalendar:{day:jest.fn().mockResolvedValue(calendar)}});
   await f.service.generateDate(date);
   const inputs=f.ai.mock.calls.map(([p])=>({name:p.name,input:JSON.parse(p.input)}));
   expect(inputs.find(i=>i.name==='brand_native_episode_v2')?.input.editorialCalendar).toEqual(expect.objectContaining({role:'primary',occasions:calendar.occasions,travelThemes:['business']}));
   expect(inputs.find(i=>i.name==='brand_final_editor_v1')?.input.editorialCalendar).toEqual(expect.objectContaining({role:'primary',publicThemes:['Creative remote work']}));
   expect(f.stored.posts[0].calendarContextKey).toMatch(/^[a-f0-9]{64}$/);
+  expect(inputs.filter(i=>i.name==='brand_native_episode_v2'&&i.input.slot.seriesKey==='calendar-travel-diary').length).toBeGreaterThan(1);
+
+});
+
+it('Fill Missing refreshes completed stale drafts when a travel event is added and preserves owner-approved work',async()=>{
+  const f=setup();await f.service.generateDate(date);
+  const first=f.stored.posts[0];first.status='ready';first.ownerApprovedDigest=reviewDigest(first);
+  const protectedDigest=reviewDigest(first);
+  const calendar={occasions:[],travelThemes:['leisure'],publicThemes:[],timeAway:true,travelActive:true,holidayTheme:false};
+  Object.assign(f.service,{lifeCalendar:{day:jest.fn().mockResolvedValue(calendar)}});
+  await f.service.generateDate(date);
+  expect(reviewDigest(f.stored.posts.find((p:any)=>p.id===first.id))).toBe(protectedDigest);
+  expect(f.stored.supersededDrafts.length).toBeGreaterThan(0);
+  expect(f.stored.posts.filter((p:any)=>p.seriesKey==='calendar-travel-diary').length).toBeGreaterThanOrEqual(2);
+});
+
+
+it('researches a public city once per day, passes citations to each local writer and stores selected sources',async()=>{
+ const f=setup();
+ const location={city:'Gangtok',region:'Sikkim',country:'India',publicPlace:'MG Marg'};
+ const calendar={occasions:[],travelThemes:['leisure'],publicThemes:[],timeAway:true,travelActive:true,holidayTheme:false,travelLocations:[location]};
+ Object.assign(f.service,{lifeCalendar:{day:jest.fn().mockResolvedValue(calendar)}});
+ const facts='MG Marg in Gangtok is a pedestrian public street lined with local shops and cafes.';
+ const research=jest.fn(async()=>({passages:[{text:facts,citations:[{start:0,end:facts.length,title:'Tourism',url:'https://example.org/tourism'}]}],usage:{input_tokens:100,output_tokens:200}}));
+ Object.assign((f.service as any).ai,{searchCorporateResearch:research});
+ await f.service.generateDate(date);
+ expect(research).toHaveBeenCalledTimes(1);
+ expect(research).toHaveBeenCalledWith(expect.stringContaining('Gangtok'),'travel');
+ const calls=f.ai.mock.calls.map(([p])=>({name:p.name,input:JSON.parse(p.input)})).filter(i=>i.name==='brand_native_episode_v2'&&i.input.slot.seriesKey==='calendar-travel-diary');
+ expect(calls.length).toBeGreaterThan(1);
+ expect(calls.every(i=>i.input.researchSources[0]?.url==='https://example.org/tourism')).toBe(true);
+ expect(f.stored.posts.some((p:any)=>p.concept?.researchSources?.[0]?.url==='https://example.org/tourism')).toBe(true);
 });
