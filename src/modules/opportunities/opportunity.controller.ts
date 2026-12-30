@@ -23,6 +23,9 @@ export class OpportunityController {
   @Post('research') research() {
     return this.opportunities.startResearch('manual');
   }
+  @Post('ideas/:id/explanation') explain(@Param('id') id: string) {
+    return this.opportunities.startExplanation(id);
+  }
   @Post('ideas/:id/decision') decide(
     @Param('id') id: string,
     @Body() input: unknown,

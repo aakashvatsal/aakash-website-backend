@@ -151,12 +151,59 @@ export type OpportunityEconomics = {
   breakEvenCustomers: number;
   scenarios: Scenario[];
 };
+/** Plain-language expansion, separate from source-backed market plan and deterministic economics.
+ * Existing ideas may not have this field until expanded by the owner. */
+export type OpportunityExplanation = {
+  problem: {
+    customer: string;
+    trigger: string;
+    currentProcess: string;
+    painAndCost: string;
+    willingnessToPay: string;
+    evidenceAndUnknowns: string;
+  };
+  solution: {
+    offer: string;
+    beforeAndAfter: string;
+    deliveryMechanism: string;
+    boundaries: string;
+    steps: { step: string; customer: string; system: string; result: string }[];
+  };
+  examples: {
+    kind: 'normal_delivery' | 'exception_handling' | 'first_sale';
+    title: string;
+    scenario: string;
+    input: string;
+    oldWay: string;
+    newWay: string;
+    output: string;
+    outcomeToMeasure: string;
+    assumption: string;
+  }[];
+  execution: {
+    offerAndBilling: string;
+    firstTenCustomers: string;
+    mvpBuildOrder: string;
+    firstWeek: {
+      task: string;
+      who: string;
+      deliverable: string;
+      passGate: string;
+    }[];
+    dayToDay: string;
+    handoverExample: string;
+    failureResponse: string;
+    validationDecision: string;
+  };
+};
 export type OpportunityIdea = {
   id: string;
   status: 'pending' | 'proceed' | 'rejected';
   researchDate: string;
   createdAt: string;
   plan: OpportunityPlan;
+  explanation?: OpportunityExplanation;
+  explanationUpdatedAt?: string;
   sources: ResearchSource[];
   economics: OpportunityEconomics;
   settingsSnapshot: OpportunitySettings;
@@ -194,7 +241,8 @@ export type OpportunityRun = {
   status: 'running' | 'completed' | 'failed';
   stage: 'research' | 'planning' | 'validation' | 'completed' | 'failed';
   planningVersion?: number;
-  planSection?: 'market' | 'execution';
+  planSection?: 'market' | 'execution' | 'explanation';
+  kind?: 'research' | 'explanation';
   round?: number;
   maxRounds?: number;
   attemptNumber?: number;
@@ -546,6 +594,124 @@ export const OPPORTUNITY_PLAN_SCHEMA = obj({
     nextAction: str,
   }),
 });
+export const OPPORTUNITY_EXPLANATION_SCHEMA = obj({
+  problem: obj({
+    customer: str,
+    trigger: str,
+    currentProcess: str,
+    painAndCost: str,
+    willingnessToPay: str,
+    evidenceAndUnknowns: str,
+  }),
+  solution: obj({
+    offer: str,
+    beforeAndAfter: str,
+    deliveryMechanism: str,
+    boundaries: str,
+    steps: arr(
+      obj({ step: str, customer: str, system: str, result: str }),
+      4,
+      6,
+    ),
+  }),
+  examples: arr(
+    obj({
+      kind: en('normal_delivery', 'exception_handling', 'first_sale'),
+      title: str,
+      scenario: str,
+      input: str,
+      oldWay: str,
+      newWay: str,
+      output: str,
+      outcomeToMeasure: str,
+      assumption: str,
+    }),
+    3,
+    3,
+  ),
+  execution: obj({
+    offerAndBilling: str,
+    firstTenCustomers: str,
+    mvpBuildOrder: str,
+    firstWeek: arr(
+      obj({ task: str, who: str, deliverable: str, passGate: str }),
+      3,
+      5,
+    ),
+    dayToDay: str,
+    handoverExample: str,
+    failureResponse: str,
+    validationDecision: str,
+  }),
+});
+/** Require distinct, worked examples and actual explanatory prose, not headings or placeholder text. */
+export function validateExplanation(value: unknown): OpportunityExplanation {
+  checkShape(value, OPPORTUNITY_EXPLANATION_SCHEMA, 'business explanation');
+  const report = value as OpportunityExplanation;
+  if (new Set(report.examples.map((e) => e.kind)).size !== 3)
+    fail(
+      'Provide all three distinct example types: delivery, exception and first sale.',
+    );
+  if (
+    new Set(report.examples.map((e) => normalizeKey(e.title))).size !== 3 ||
+    new Set(report.examples.map((e) => normalizeKey(e.scenario))).size !== 3 ||
+    new Set(report.examples.map((e) => normalizeKey(e.newWay))).size !== 3
+  )
+    fail('Examples must describe three distinct situations.');
+  if (
+    new Set(report.solution.steps.map((e) => normalizeKey(e.step))).size !==
+    report.solution.steps.length
+  )
+    fail('Solution stages must be distinct.');
+  if (
+    new Set(report.execution.firstWeek.map((e) => normalizeKey(e.task)))
+      .size !== report.execution.firstWeek.length
+  )
+    fail('First-week tasks must be distinct.');
+  const paragraphs = [
+    ...Object.values(report.problem),
+    report.solution.offer,
+    report.solution.beforeAndAfter,
+    report.solution.deliveryMechanism,
+    report.solution.boundaries,
+    ...report.examples.flatMap((e) => [
+      e.scenario,
+      e.input,
+      e.oldWay,
+      e.newWay,
+      e.output,
+      e.outcomeToMeasure,
+      e.assumption,
+    ]),
+    report.execution.offerAndBilling,
+    report.execution.firstTenCustomers,
+    report.execution.mvpBuildOrder,
+    report.execution.dayToDay,
+    report.execution.handoverExample,
+    report.execution.failureResponse,
+    report.execution.validationDecision,
+  ];
+  if (
+    paragraphs.some(
+      (v) =>
+        v.trim().split(/\s+/).length < 8 ||
+        /^(?:n\/a|tbd|to be determined|not applicable|unknown)$/i.test(
+          v.trim(),
+        ),
+    )
+  )
+    fail(
+      'Explain the problem, solution, examples, and plan in complete practical prose, not placeholders.',
+    );
+  if (new Set(paragraphs.map(normalizeKey)).size < paragraphs.length * 0.8)
+    fail(
+      'Business explanation repeats generic text rather than explaining each section.',
+    );
+  if (JSON.stringify(report).length > 35000)
+    fail('Business explanation is too long; keep each field focused.');
+  return report;
+}
+
 export const OPPORTUNITY_RESPONSE_SCHEMA = obj({
   viable: { type: 'boolean' },
   reason: str,

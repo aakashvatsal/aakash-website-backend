@@ -10,6 +10,9 @@ import {
   type OpportunityExecutionPlan,
   OPPORTUNITY_MARKET_SCHEMA,
   OPPORTUNITY_EXECUTION_SCHEMA,
+  OPPORTUNITY_EXPLANATION_SCHEMA,
+  validateExplanation,
+  type OpportunityExplanation,
   manualAttemptLimit,
   OPPORTUNITY_PLAN_SCHEMA,
   researchGate,
@@ -102,6 +105,37 @@ export function samplePlan(): OpportunityPlan {
     operatorHoursPerWeek: 8,
   };
   return p;
+}
+function sampleExplanation(): OpportunityExplanation {
+  // Distinct synthetic paragraphs populate the contract; semantic content is tested by
+  // the prompt fixtures and live editorial review rather than asserting real facts.
+  let n = 0;
+  const explain = (schema: Record<string, unknown>): unknown => {
+    if (schema.enum) return (schema.enum as string[])[0];
+    if (schema.type === 'string')
+      return (
+        'Synthetic explanatory paragraph for distinct field ' +
+        ++n +
+        ' describing a customer action, specific output and measurable test.'
+      );
+    if (schema.type === 'object')
+      return Object.fromEntries(
+        Object.entries(
+          schema.properties as Record<string, Record<string, unknown>>,
+        ).map(([k, v]) => [k, explain(v)]),
+      );
+    if (schema.type === 'array')
+      return Array.from({ length: Number(schema.minItems) }, () =>
+        explain(schema.items as Record<string, unknown>),
+      );
+  };
+  const out = explain(OPPORTUNITY_EXPLANATION_SCHEMA) as OpportunityExplanation;
+  out.examples.forEach((example, i) => {
+    example.kind = (
+      ['normal_delivery', 'exception_handling', 'first_sale'] as const
+    )[i];
+  });
+  return out;
 }
 const settings = { ...DEFAULT_OPPORTUNITY_SETTINGS };
 const now = new Date('2026-12-27T05:00:00.000Z');
@@ -338,11 +372,21 @@ function harness(initial: OpportunityState = state()) {
     async (request: {
       name: string;
     }): Promise<{
-      data: OpportunityMarketResult | OpportunityExecutionPlan;
+      data:
+        | OpportunityMarketResult
+        | OpportunityExecutionPlan
+        | OpportunityExplanation;
       model: string;
       responseId: string;
       usage: null;
     }> => {
+      if (request.name.includes('explanation'))
+        return {
+          data: sampleExplanation(),
+          model: 'test',
+          responseId: 'explanation',
+          usage: null,
+        };
       const keys = request.name.includes('execution')
         ? Object.keys(OPPORTUNITY_EXECUTION_SCHEMA.properties as object)
         : Object.keys(
@@ -435,8 +479,8 @@ describe('Opportunity Studio persistence and asynchronous workflow', () => {
       }),
     ]);
     expect(h.research).toHaveBeenCalledTimes(2);
-    expect(h.writer).toHaveBeenCalledTimes(3);
-    expect(h.usage.assertBudget).toHaveBeenCalledTimes(5);
+    expect(h.writer).toHaveBeenCalledTimes(4);
+    expect(h.usage.assertBudget).toHaveBeenCalledTimes(6);
     const first = opportunityLane(h.state().run!.day, 1, 1);
     const second = opportunityLane(h.state().run!.day, 1, 2);
     expect(first).not.toBe(second);
@@ -500,7 +544,7 @@ describe('Opportunity Studio persistence and asynchronous workflow', () => {
     await h.service.startResearch();
     await h.settle();
     expect(h.research).toHaveBeenCalledTimes(2);
-    expect(h.writer).toHaveBeenCalledTimes(2);
+    expect(h.writer).toHaveBeenCalledTimes(3);
     expect(h.state().current?.status).toBe('pending');
     expect(h.state().run?.screenings?.[0]).toMatchObject({
       stage: 'research',
@@ -659,7 +703,7 @@ describe('Opportunity Studio persistence and asynchronous workflow', () => {
     await h.service.startResearch();
     await h.settle();
     expect(h.research).toHaveBeenCalledTimes(1);
-    expect(h.writer).toHaveBeenCalledTimes(3);
+    expect(h.writer).toHaveBeenCalledTimes(4);
     expect(h.writer).toHaveBeenNthCalledWith(
       3,
       expect.objectContaining({
@@ -695,7 +739,7 @@ describe('Opportunity Studio persistence and asynchronous workflow', () => {
     expect(h.writer).toHaveBeenCalledTimes(3);
     expect(h.state().current).toBeNull();
     expect(h.state().run?.failure?.code).toBe('output_limit');
-    expect(h.state().run?.planningVersion).toBe(2);
+    expect(h.state().run?.planningVersion).toBe(3);
   });
   it('permits one extra manual attempt for a pre-upgrade output-limit failure, never for a new sectioned run', () => {
     const initial = state();
@@ -745,8 +789,8 @@ describe('Opportunity Studio persistence and asynchronous workflow', () => {
     const current = h.state().current!;
     expect(current.status).toBe('pending');
     expect(h.research).toHaveBeenCalledTimes(1);
-    expect(h.writer).toHaveBeenCalledTimes(2);
-    expect(h.usage.assertBudget).toHaveBeenCalledTimes(3);
+    expect(h.writer).toHaveBeenCalledTimes(3);
+    expect(h.usage.assertBudget).toHaveBeenCalledTimes(4);
     await expect(h.service.startResearch()).rejects.toThrow();
     await h.service.decide(current.id, {
       decision: 'proceed',
@@ -803,5 +847,114 @@ describe('Opportunity Studio persistence and asynchronous workflow', () => {
     expect(h.research).not.toHaveBeenCalled();
     expect(h.state().current).toBeNull();
     expect(h.state().run?.error).toMatch(/hard daily budget/);
+  });
+});
+
+describe('Opportunity Studio detailed business explanation', () => {
+  it('requires three different worked examples and complete explanatory text', () => {
+    const detail = sampleExplanation();
+    expect(validateExplanation(detail)).toEqual(detail);
+    expect(() =>
+      validateExplanation({ ...detail, examples: detail.examples.slice(0, 2) }),
+    ).toThrow();
+    expect(() =>
+      validateExplanation({
+        ...detail,
+        problem: { ...detail.problem, painAndCost: 'TBD' },
+      }),
+    ).toThrow('complete practical prose');
+    const repeated = sampleExplanation();
+    repeated.examples[1].kind = repeated.examples[0].kind;
+    expect(() => validateExplanation(repeated)).toThrow('three distinct');
+  });
+  it('new ideas are not published without a detailed explanation; retries only the explanation', async () => {
+    const h = harness(),
+      original = h.writer.getMockImplementation()!;
+    let failed = false;
+    h.writer.mockImplementation(async (request) => {
+      if (request.name.includes('explanation') && !failed) {
+        failed = true;
+        throw new Error(
+          'AI structured response did not complete: max_output_tokens. responseId=resp_explain',
+        );
+      }
+      return original(request);
+    });
+    await h.service.startResearch();
+    await h.settle();
+    expect(h.state().run?.status).toBe('completed');
+    expect(h.state().current?.explanation?.examples).toHaveLength(3);
+    expect(h.research).toHaveBeenCalledTimes(1);
+    expect(h.writer).toHaveBeenCalledTimes(4);
+    expect(h.writer.mock.calls[3][0]).toMatchObject({
+      name: 'opportunity_plan_explanation_v3',
+      maxOutputTokens: 9000,
+    });
+  });
+  it('expands the current idea in place, without another research attempt or changing decision and economics', async () => {
+    const current = idea('proceed'),
+      initial = {
+        ...state(),
+        current,
+        attemptsToday: 2,
+        lastAttemptDay: istDay(),
+      };
+    const h = harness(initial);
+    expect((await h.service.overview()).canExplain).toBe(true);
+    const claims = await Promise.allSettled([
+      h.service.startExplanation(current.id),
+      h.service.startExplanation(current.id),
+    ]);
+    expect(claims.filter((x) => x.status === 'fulfilled')).toHaveLength(1);
+    await h.settle();
+    expect(h.state().current).toMatchObject({
+      id: current.id,
+      status: 'proceed',
+      plan: current.plan,
+      economics: current.economics,
+      sources: current.sources,
+      explanation: sampleExplanation(),
+    });
+    expect(h.state().attemptsToday).toBe(2);
+    expect(h.research).not.toHaveBeenCalled();
+    expect(h.writer).toHaveBeenCalledTimes(1);
+    expect((await h.service.overview()).canExplain).toBe(false);
+    await expect(h.service.startExplanation(current.id)).rejects.toThrow();
+  });
+  it('preserves the original current idea when explanation fails and limits manual attempts', async () => {
+    const current = idea('pending'),
+      h = harness({ ...state(), current });
+    h.writer.mockRejectedValue(new Error('Provider unavailable'));
+    await h.service.startExplanation(current.id);
+    await h.settle();
+    expect(h.state().current).toEqual(current);
+    expect(h.state().run?.error).toContain('existing idea is unchanged');
+    await h.service.startExplanation(current.id);
+    await h.settle();
+    expect((await h.service.overview()).canExplain).toBe(false);
+    await expect(h.service.startExplanation(current.id)).rejects.toThrow(
+      'Two explanation attempts',
+    );
+    expect(h.research).not.toHaveBeenCalled();
+  });
+  it('never publishes malformed or incomplete explanations after bounded quality retry', async () => {
+    const h = harness(),
+      original = h.writer.getMockImplementation()!;
+    h.writer.mockImplementation(async (request) =>
+      request.name.includes('explanation')
+        ? {
+            data: { ...sampleExplanation(), examples: [] },
+            model: 'test',
+            responseId: 'bad',
+            usage: null,
+          }
+        : original(request),
+    );
+    await h.service.startResearch();
+    await h.settle();
+    expect(h.state().current).toBeNull();
+    expect(h.state().run?.failure?.code).toBe('quality_gate');
+    expect(h.writer).toHaveBeenCalledTimes(4);
+    expect(h.research).toHaveBeenCalledTimes(1);
   });
 });
